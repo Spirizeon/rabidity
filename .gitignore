@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.venv-heretic/
+.vendor/
+corpus/raw/
+corpus/atomic-red-team/
+pipeline/
+data/
+models/
+adapter/
+*.jsonl
+!examples/*.jsonl
+checkpoints/

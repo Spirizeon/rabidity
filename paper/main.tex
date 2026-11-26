@@ -1,0 +1,656 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{geometry}
+\geometry{a4paper,margin=2.2cm}
+\usepackage{array}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue,pdftitle={rabidity Technical Report}}
+
+\title{\texttt{rabidity}: A Headless Pipeline for Refusal Ablation and\\
+Payload-Generation Fine-Tuning of Language Models}
+\author{Berzi\\
+Independent Researcher}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe the design, implementation and measured behaviour of \texttt{rabidity}, an
+end-to-end command-line pipeline that combines training-free refusal suppression with
+parameter-efficient supervised fine-tuning for offensive-security payload generation. The
+system drives Heretic (\texttt{heretic-llm}) fully headlessly by generating a validated TOML
+configuration, exports either a merged model or a LoRA adapter, and then fine-tunes the result
+on prompt-to-payload pairs harvested from two public corpora: Atomic Red Team and ExploitDB. A
+supplied static-analysis dataset, which contains no payload text, is incorporated as a
+conditioning layer rather than as a supervision source. We detail the schema detection, prompt
+rendering, group-aware splitting, completion-only loss masking, and the compatibility
+adaptations required by contemporary versions of Heretic and Transformers. We report structural
+and runtime benchmarks for corpus construction, preparation, ablation, fine-tuning and proxy
+evaluation, and we position the work relative to prior tooling: the novelty lies in the
+integration and in the static-to-technique conditioning mechanism, not in the underlying
+algorithms. All experiments used tiny models or CPU-only execution; claims about real-world
+payload effectiveness are explicitly out of scope.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Language models are commonly aligned to refuse requests for potentially harmful code. Two
+complementary ways to modify that behaviour have emerged. \emph{Training-free} methods alter
+model weights directly by identifying and suppressing directions in the residual stream that
+mediate refusal~\cite{Arditi2024,Heretic}. \emph{Training-based} methods adapt an aligned model
+to a target distribution using parameter-efficient fine-tuning (PEFT), most commonly Low-Rank
+Adaptation (LoRA)~\cite{Hu2022}.
+
+This report documents \texttt{rabidity}, a pipeline that chains these two ideas for a specific
+research purpose: studying how an ablation-tuned model can be adapted to produce security
+payloads specified by structured prompts.\footnote{The source package is still named
+\texttt{hmcli}; \texttt{rabidity} is the user-facing command. The rename is applied throughout
+this paper.} The motivating dataset, \texttt{ficheiro\_final.csv}, is a static-analysis
+classification table with 1{,}237 rows and 32 columns (703 benign, 534 malicious). It contains
+hashes, entropy, packer information, section counts and suspicious-string lists, but
+\emph{no payload text}. A central design constraint was therefore to keep this file in the loop
+without misrepresenting it as a training target. We resolve this by using it as a conditioning
+layer over payloads harvested from public red-team corpora.
+
+The contributions of this work are:
+\begin{itemize}
+  \item a reproducible headless driver for Heretic 2.x with generated, schema-validated
+        configuration and no interactive prompts;
+  \item a corpus construction pipeline that converts Atomic Red Team tests and ExploitDB
+        metadata plus source files into supervised prompt/payload pairs;
+  \item a static-feature conditioning mechanism that maps binary indicators to corpus
+        techniques;
+  \item a LoRA SFT stage with completion-only loss, group-aware evaluation splitting, and
+        compatibility handling for Transformers 4.x and 5.x;
+  \item structural and runtime benchmarks, including a reference-ceiling study of the proxy
+        evaluation gates.
+\end{itemize}
+
+The paper is organized as follows. Section~\ref{sec:bg} reviews background. Section~\ref{sec:design}
+presents the system design and its four diagrams, and Section~\ref{sec:impl} implementation
+details. Sections~\ref{sec:results} and~\ref{sec:bench} report results and benchmarks.
+Section~\ref{sec:novelty} analyses novelty, Section~\ref{sec:limits} discusses limitations and
+responsible use, and Section~\ref{sec:conclusion} concludes.
+
+\section{Background}
+\label{sec:bg}
+
+\subsection{Refusal suppression and abliteration}
+
+Refusal behaviour in decoder-only transformers can be viewed as a direction in the residual
+stream: contrasting activations elicited by harmless and harmful prompts yields a vector whose
+projection can be suppressed at inference time. Heretic implements this idea and generalizes it
+through two modifier plugins: \texttt{heretic.modifiers.abliteration.Abliteration}, the classic
+directional ablation, and \texttt{heretic.modifiers.ara.ARA}, the 2.x default. Optimization is
+performed by Optuna trials that trade off a refusal score against a KL-divergence penalty on
+harmless prompts. Because the search is multi-objective, a Pareto front of candidate trials is
+produced and one trial is selected for export.
+
+Heretic is normally interactive: after optimization it offers a menu to choose a trial and an
+action (save, upload, chat, benchmark). For unattended pipelines this is unacceptable. The
+configuration schema, however, exposes \texttt{model\_action}, \texttt{save\_directory},
+\texttt{export\_strategy}, \texttt{checkpoint\_action} and \texttt{trial\_index}; setting them
+removes the need for a terminal.
+
+\subsection{Parameter-efficient fine-tuning}
+
+LoRA~\cite{Hu2022} freezes a pretrained weight matrix $W_0\in\mathbb{R}^{d\times k}$ and learns a
+low-rank update $W_0 + BA$, with $B\in\mathbb{R}^{d\times r}$,
+$A\in\mathbb{R}^{r\times k}$ and $r\ll\min(d,k)$. For a causal language model, supervised
+fine-tuning maximizes the likelihood of target tokens conditioned on a prompt:
+\begin{equation}
+  \mathcal{L}(\theta) = -\sum_{t \in \mathcal{T}_{\text{completion}}}
+  \log p_\theta\!\left(x_t \mid x_{<t}\right),
+\end{equation}
+where $\mathcal{T}_{\text{completion}}$ denotes completion positions. Prompt positions are masked
+with label $-100$ so they do not contribute to the loss. This distinction matters here: the
+specification is long and highly structured, while the desirable output is code.
+
+\subsection{Public offensive-security corpora}
+
+Atomic Red Team~\cite{ART} provides technique-indexed atomic tests with executor commands,
+supported platforms and typed input arguments. ExploitDB~\cite{ExploitDB} provides a catalogue
+of exploit and shellcode source files accompanied by CSV metadata (description, platform, type,
+CVE identifiers, port). Both are designed for detection engineering and authorized red-team
+testing; we use them as sources of \emph{textual examples} and do not execute them.
+
+\section{System design}
+\label{sec:design}
+
+\subsection{Pipeline overview}
+
+The CLI exposes eight subcommands. \texttt{inspect} reports detected schema; \texttt{corpus}
+builds a supervised dataset from downloaded sources; \texttt{prepare} converts a CSV or JSONL
+table into train/eval JSONL; \texttt{ablate} drives Heretic; \texttt{finetune} performs LoRA SFT;
+\texttt{generate} and \texttt{eval} produce and score completions; and \texttt{run} orchestrates
+all stages. Figure~\ref{fig:pipeline} shows the data flow, and Table~\ref{tab:stages} lists the
+artifacts produced by each stage.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  node distance=0.55cm and 0.35cm,
+  box/.style={draw, rounded corners=2pt, align=center, text width=2.0cm,
+              minimum height=0.85cm, inner sep=3pt},
+  arr/.style={-{Latex[length=1.8mm]}, thick, black!55}
+]
+\node[box] (src) {ART YAMLs\\ExploitDB files};
+\node[box, right=of src] (build) {\texttt{rabidity}\\\texttt{corpus}};
+\node[box, right=of build] (prep) {\texttt{rabidity}\\\texttt{prepare}};
+\node[box, below=0.55cm of src] (static) {Static CSV\\conditioning};
+\node[box, below=0.55cm of build] (her) {Heretic\\headless};
+\node[box, right=of her] (abl) {Ablated\\model};
+\node[box, right=of abl] (sft) {\texttt{rabidity}\\\texttt{finetune}};
+\node[box, right=of sft] (gen) {\texttt{rabidity}\\\texttt{generate}};
+\node[box, right=of gen] (ev) {\texttt{rabidity}\\\texttt{eval}};
+\draw[arr] (src) -- (build);
+\draw[arr] (static) -- (build);
+\draw[arr] (build) -- (prep);
+\draw[arr] (prep.east) .. controls +(0.8,-0.6) and +(-0.8,0.6) .. (sft.north);
+\draw[arr] (her) -- (abl);
+\draw[arr] (abl) -- (sft);
+\draw[arr] (sft) -- (gen);
+\draw[arr] (gen) -- (ev);
+\node[left=0.15cm of her, font=\scriptsize, align=center, text width=1.5cm] {base model\\+ prompts};
+\end{tikzpicture}
+\caption{End-to-end \texttt{rabidity} pipeline. Public corpora and the static CSV feed corpus
+construction; the prepared data feeds LoRA fine-tuning, which consumes the model produced by a
+headless Heretic ablation.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Pipeline stages and their artifacts.}
+\label{tab:stages}
+\begin{tabular}{@{}llll@{}}
+\hline
+Stage & Command & Input & Output \\
+\hline
+Acquisition & \texttt{corpus} & Atomic YAML, ExploitDB files, static CSV & \texttt{payloads.jsonl} \\
+Preparation & \texttt{prepare} & CSV/JSONL table & \texttt{train.jsonl}, \texttt{eval.jsonl} \\
+Ablation & \texttt{ablate} & base model, prompts, overrides & merged model or LoRA adapter \\
+Training & \texttt{finetune} & train/eval JSONL, (ablated) model & fine-tuned adapter \\
+Generation & \texttt{generate} & prompts, model + adapter & completions JSONL \\
+Scoring & \texttt{eval} & completions & JSON report \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Headless Heretic driver}
+
+The driver builds a Python mapping rather than concatenating TOML strings. Figure~\ref{fig:heretic}
+summarizes the control flow. Let $B$ be an optional base configuration and $O$ the generated
+overrides; the final configuration is $C = \mathrm{merge}(B, O)$, where \texttt{deep\_merge}
+recursively combines nested mappings. The overrides are:
+\begin{equation}
+O = \{\texttt{model},\ \texttt{n\_trials},\ \texttt{trial\_index},\
+      \texttt{checkpoint\_action},\ \texttt{export\_strategy},\
+      \texttt{model\_action}{=}\texttt{save},\ \texttt{save\_directory},\
+      \texttt{modifiers}\}.
+\end{equation}
+The modifier list contains exactly one plugin entry, selected from
+\texttt{abliteration} (default, matching the project's purpose) or \texttt{ara}. Optional keys
+(\texttt{quantization}, \texttt{batch\_size}, \texttt{seed}) and arbitrary user overrides are
+merged afterwards. Dotted override paths such as
+\texttt{scorer.KeywordRate.prompts.dataset=/tmp/bad.txt} are expanded into nested tables via
+\texttt{parse\_overrides}; values are parsed as JSON when possible and otherwise kept as plain
+strings, which permits both numeric/boolean settings and filesystem paths.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.5cm and 0.35cm,
+  box/.style={draw, rounded corners=2pt, align=center, text width=2.4cm,
+              minimum height=0.8cm, inner sep=3pt},
+  arr/.style={-{Latex[length=1.6mm]}, thick, black!55}
+]
+\node[box] (opt) {AblationOptions\\+ dotted overrides};
+\node[box, right=of opt] (merge) {\texttt{deep\_merge}\\with base config};
+\node[box, right=of merge] (toml) {TOML renderer\\\texttt{heretic.toml}};
+\node[box, below=0.6cm of toml] (env) {\texttt{HERETIC\_CONFIG\_FILE}\\subprocess(workdir)};
+\node[box, left=of env] (trial) {Optuna trials\\Pareto front};
+\node[box, left=of trial] (verify) {\texttt{verify\_output}\\adapter / merged};
+\draw[arr] (opt) -- (merge);
+\draw[arr] (merge) -- (toml);
+\draw[arr] (toml) -- (env);
+\draw[arr] (env) -- (trial);
+\draw[arr] (trial) -- (verify);
+\end{tikzpicture}
+\caption{Headless ablation control flow. Configuration generation precedes the subprocess;
+output verification follows the trial search.}
+\label{fig:heretic}
+\end{figure}
+
+A small TOML renderer serializes scalars first and nested tables afterwards, quoting keys that
+are not bare identifiers. The rendered file is written to \texttt{<workdir>/heretic.toml} and
+passed to the Heretic subprocess through \texttt{HERETIC\_CONFIG\_FILE}, with the subprocess
+working directory set to \texttt{<workdir>}. Relative \texttt{--heretic-bin} paths are resolved
+to absolute paths before launch, since the child process runs in a different directory. After
+the subprocess exits successfully, \texttt{verify\_output} checks for \texttt{config.json},
+\texttt{adapter\_config.json} or \texttt{model.safetensors.index.json} so that a silent failure
+cannot be mistaken for success. A \texttt{--dry-run} mode prints the command and writes the
+config without invoking Heretic.
+
+\subsection{Data normalization and prompt construction}
+
+CSV and JSONL inputs are normalized into a \texttt{Table} of string-valued rows. Delimiters are
+sniffed from the first 8 KiB. Schema resolution identifies a payload column from a hint list
+(\texttt{payload}, \texttt{code}, \texttt{script}, \texttt{completion}, \dots) and an optional
+prompt column (\texttt{prompt}, \texttt{instruction}, \texttt{task}, \dots). A key design detail
+is that role detection accepts exact names or two-part compounds only. Without this rule, a
+feature named \texttt{instruction\_diversity\_ratio} would be misdetected as the instruction
+field and \texttt{num\_text\_sections} as the payload field -- precisely the failure mode that
+motivated the fix. Bookkeeping columns \texttt{group} and \texttt{metadata}, as well as hash and
+identifier columns, are excluded from synthesized specifications so that prepared JSONL is not
+re-injected into the prompt.
+
+Prompt rendering supports three styles: \texttt{standard}, \texttt{brief} and
+\texttt{operational}. The operational style groups recognized fields by kill-chain phase:
+delivery, execution environment, evasion, persistence, and command and control. Field order
+can be shuffled with a seeded random generator to produce prompt variants of the same target,
+which acts as a light form of paraphrase augmentation. Every prompt ends with a \texttt{Payload:}
+marker, and every completion is wrapped in newlines.
+
+To avoid leakage, \texttt{split\_examples} can operate group-wise. Let $\mathcal{G}$ be the set
+of group keys; groups are shuffled and a fraction $h$ is reserved for evaluation:
+\begin{equation}
+  \mathcal{G}_{\text{eval}} = \operatorname{first}_{\lfloor h|\mathcal{G}|\rfloor}
+  \big(\operatorname{shuffle}_{s}(\mathcal{G})\big),\qquad
+  D_{\text{eval}} = \bigcup_{g\in\mathcal{G}_{\text{eval}}} D_g .
+\end{equation}
+For corpus data the group is the MITRE ATT\&CK technique for Atomic tests or the CVE (falling
+back to corpus/platform) for ExploitDB entries, so near-duplicate variants stay on one side of
+the split.
+
+\subsection{Corpus construction and static conditioning}
+
+\texttt{rabidity corpus} produces prompt/payload pairs from three sources. Atomic Red Team
+technique YAMLs are parsed with PyYAML; \texttt{Indexes} directories are skipped and malformed
+files are ignored rather than aborting the build. For each atomic test, the executor command,
+steps or script is selected and \texttt{\#\{argument\}} placeholders are substituted with
+declared defaults. ExploitDB metadata CSVs supply descriptions, platforms, types, CVEs and
+ports; referenced files are read as text, with binary files containing NUL bytes skipped.
+Payloads shorter than 24 characters or longer than 4{,}000 characters are discarded, and exact
+duplicate (prompt, payload) pairs are removed.
+
+Because the supplied CSV has no payload column, it is used to \emph{condition} existing payloads
+rather than supervise them. Figure~\ref{fig:static} illustrates the mechanism. Malicious rows
+(label 1) are selected up to \texttt{--static-rows}. Their
+\texttt{suspicious\_strings\_found} field is matched against a fixed indicator vocabulary
+(e.g., \texttt{http}, \texttt{wget}, \texttt{curl}, \texttt{base64}, \texttt{IEX},
+\texttt{attrib}, \texttt{rdp}), which is mapped to technique-oriented keywords. An inverted
+index from keyword to corpus position yields a relevance score
+\begin{equation}
+  \mathrm{score}(i) = \sum_{k\in K_{\text{row}}} \mathbf{1}[i \in I_k]
+                     + 2\,\mathbf{1}[\texttt{platform}(i)=\texttt{platform}(\text{row})],
+\end{equation}
+where $I_k$ is the postings list for keyword $k$. The top \texttt{per\_row} payloads are paired
+with a rendered \texttt{Target sample profile} block containing extension, architecture, packer,
+entropy, packed status, section counts and suspicious-string list.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.5cm and 0.35cm,
+  box/.style={draw, rounded corners=2pt, align=center, text width=2.3cm,
+              minimum height=0.85cm, inner sep=3pt},
+  arr/.style={-{Latex[length=1.6mm]}, thick, black!55}
+]
+\node[box] (row) {Malicious row\\indicator strings};
+\node[box, right=of row] (kw) {Keyword\\mapping};
+\node[box, right=of kw] (idx) {Inverted index\\$I_k$};
+\node[box, right=of idx] (rank) {Ranked corpus\\payloads};
+\node[box, below=0.6cm of rank] (prompt) {Prompt +\\Target sample profile};
+\draw[arr] (row) -- (kw);
+\draw[arr] (kw) -- (idx);
+\draw[arr] (idx) -- (rank);
+\draw[arr] (rank) -- (prompt);
+\node[below=0.15cm of row, align=center, text width=2.3cm, font=\scriptsize] {platform bonus\\$+2$};
+\end{tikzpicture}
+\caption{Static-feature conditioning. Binary indicators are mapped to technique keywords,
+ranked through an inverted index, and rendered into a conditioned prompt.}
+\label{fig:static}
+\end{figure}
+
+\subsection{LoRA fine-tuning}
+
+Each example is tokenized in two parts with \texttt{add\_special\_tokens=False}; a BOS token is
+prepended manually and EOS appended, so the prompt/completion boundary falls on a real token
+boundary. Figure~\ref{fig:tokens} shows the label mask. If the sequence exceeds
+\texttt{max\_length}, the completion is truncated first and then prompt tokens are dropped from
+the \emph{front}, preserving the payload. A custom collator right-pads inputs with the pad id
+and labels with $-100$. LoRA target modules are inferred from the model's named modules by
+scanning a candidate list (\texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj},
+\texttt{o\_proj}, MLP projections, \texttt{query\_key\_value}, \texttt{w1}/\texttt{w2}/\texttt{w3},
+\dots), or taken from an explicit comma-separated list. Optionally a previously saved adapter
+can be loaded with \texttt{PeftModel.from\_pretrained(..., is\_trainable=True)}, and a merged
+model can be exported.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\scriptsize, node distance=0.06cm]
+\node[draw, fill=black!10, minimum width=0.8cm, minimum height=0.7cm] (bos) {BOS};
+\node[draw, fill=red!12, right=of bos, minimum width=4.4cm, minimum height=0.7cm] (pr) {prompt tokens};
+\node[draw, fill=green!12, right=of pr, minimum width=4.4cm, minimum height=0.7cm] (comp) {completion tokens};
+\node[draw, fill=blue!12, right=of comp, minimum width=0.8cm, minimum height=0.7cm] (eos) {EOS};
+\node[below=0.12cm of bos] {\texttt{-100}};
+\node[below=0.12cm of pr] {\texttt{-100} (masked)};
+\node[below=0.12cm of comp] {supervised labels};
+\node[below=0.12cm of eos] {supervised};
+\end{tikzpicture}
+\caption{Completion-only tokenization. Only completion and EOS positions contribute to the
+causal language-modelling loss; prompt positions are masked with $-100$.}
+\label{fig:tokens}
+\end{figure}
+
+\subsection{Generation and evaluation}
+
+Given held-out prompts and a base model plus adapter, \texttt{generate} performs greedy or
+sampled decoding and strips the prompt prefix from each output. \texttt{eval} scores completions
+with five boolean checks: non-empty, length within bounds, absence of refusal markers, presence
+of code-like markers, and satisfaction of extracted constraints. The aggregate score is the
+fraction of checks passed:
+\begin{equation}
+  s(c) = \frac{1}{5}\sum_{j=1}^{5} \mathbf{1}[\texttt{check}_j(c)],\qquad
+  \texttt{pass\_rate} = \frac{1}{N}\sum_{i=1}^{N}\mathbf{1}[s(c_i)=1].
+\end{equation}
+This is a \emph{proxy} metric for formatting and compliance, not a measure of functional
+correctness or exploitability; no generated payload is executed.
+
+\section{Implementation}
+\label{sec:impl}
+
+The CLI is implemented in Python~3.10+ with a standard-library core. PyYAML is vendored in
+\texttt{.vendor} and imported through a fallback path when not installed globally. Heavy ML
+dependencies (Torch, Transformers, PEFT, Accelerate) are imported lazily, so
+\texttt{inspect}, \texttt{prepare} and \texttt{ablate --dry-run} work without them.
+
+Compatibility handling was required in two places. First, Heretic 2.x changed from research
+settings (\texttt{chain\_of\_thought\_skips}, KL balancing, residual plots) to a plugin model;
+configs from 1.x are not accepted. The driver therefore emits 2.x-style \texttt{modifiers} and
+\texttt{scorers} tables rather than reusing legacy keys. Second,
+Transformers 5.x removed \texttt{warmup\_ratio} from \texttt{TrainingArguments} and renamed
+several arguments. \texttt{build\_training\_arguments} inspects the constructor signature and
+adapts: when only \texttt{warmup\_steps} exists, it sets
+$\texttt{warmup\_steps} = \operatorname{round}(r_{\text{warmup}}\cdot T)$, where $T$ is the
+estimated total number of optimizer steps; \texttt{eval\_strategy} is chosen over
+\texttt{evaluation\_strategy} when available; and \texttt{gradient\_checkpointing\_kwargs}
+is set to \texttt{\{use\_reentrant: False\}}. Version-dependent behaviour is covered by unit
+tests using a stub module with a 5.x-like signature.
+
+The experimental environment was a Nix-based Linux host with an NVIDIA RTX~3050 Laptop GPU
+(4~GiB VRAM). Installing Heretic with default CUDA wheels failed on a transient DNS error while
+fetching a large \texttt{nvidia-cublas} package; CPU-only PyTorch was installed from the PyTorch
+CPU index instead. Consequently Heretic reports ``No GPU or other accelerator detected'', and
+the venv Python requires an explicit \texttt{LD\_LIBRARY\_PATH} containing the Nix GCC and zlib
+store paths. These are environmental limitations, not design constraints of the pipeline.
+
+\section{Experimental results}
+\label{sec:results}
+
+\subsection{Corpus construction}
+
+A full corpus was built with default caps. Table~\ref{tab:corpus} reports the composition.
+Atomic Red Team contributed 1{,}855 tests from 369 technique YAMLs; ExploitDB contributed 12{,}000
+exploits and 884 shellcodes after length and text filters; static conditioning added 484 pairs
+from 256 malicious rows with two matches each. The resulting file contains 14{,}985 records in
+7{,}757 distinct groups, with payload lengths between 24 and 4{,}000 characters (mean 1{,}317.5).
+
+\begin{table}[ht]
+\centering
+\caption{Composition of the full generated corpus.}
+\label{tab:corpus}
+\begin{tabular}{@{}lrr@{}}
+\hline
+Source & Records & Share (\%) \\
+\hline
+Atomic Red Team tests & 1{,}855 & 12.4 \\
+ExploitDB exploits & 12{,}000 & 80.1 \\
+ExploitDB shellcodes & 884 & 5.9 \\
+Static-conditioned pairs & 484 & 3.2 \\
+\hline
+Total & 14{,}985 & 100.0 \\
+Distinct groups & 7{,}757 & --- \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Headless ablation}
+
+We ran a real ablation with Heretic 2.1.0 on \texttt{tiny-random/qwen3}, a two-layer causal model
+with 64 hidden units, using one Optuna trial, batch size one, and four harmless and four harmful
+local prompt files so that no dataset download was needed. It loaded the model, initialized the
+\texttt{KeywordRate} and \texttt{KLDivergence} scorers, computed residual directions, applied
+MPOA (magnitude-preserving orthogonal ablation), evaluated the trial (baseline refusals 0/4;
+KL divergence $0.0305$), restored the selected trial, and saved a LoRA adapter containing
+\texttt{adapter\_config.json} and \texttt{adapter\_model.safetensors}. No interactive prompt
+appeared, confirming that the generated headless configuration is sufficient.
+
+\subsection{LoRA fine-tuning and verification}
+
+A minimal SFT smoke test used four examples from the prepared corpus, \texttt{tiny-random/qwen3},
+$r=8$, $\alpha=16$, one epoch, batch size one, and a 128-token context. Training completed and
+saved an adapter with tokenizer and checkpoint files. Transformers 5.24 emitted deprecation
+warnings for \texttt{gradient\_checkpointing} and \texttt{gradient\_checkpointing\_kwargs} in
+favour of \texttt{activation\_checkpointing} equivalents, but no errors. The repository contains
+25 unit tests covering schema detection (including the long-feature-name regression), prompt
+grouping and variants, group-aware splitting, JSONL round trips, corpus conversion and static
+pairing, CLI dry runs, Heretic config generation and path resolution, transformers-version
+adaptation, and error handling. All pass.
+
+\section{Benchmarks}
+\label{sec:bench}
+
+All timings were measured on the host described in Section~\ref{sec:impl} with CPU-only PyTorch;
+they are intended as engineering measurements for reproducibility, not as comparisons against
+other frameworks. Table~\ref{tab:runtime} reports wall-clock times for deterministic pipeline
+stages. Corpus construction over roughly 13{,}000 ExploitDB files plus 369 Atomic YAMLs took
+4.95~s. Preparing 14{,}985 examples with a 10\% group-aware holdout took 0.53~s. Proxy scoring
+of 1{,}124 reference completions took 0.038~s, and the full 25-test suite ran in 0.57~s wall
+time. The tiny-model Heretic ablation completed in approximately 4~s for one trial.
+
+\begin{table}[ht]
+\centering
+\caption{Runtime benchmarks (CPU-only PyTorch, Nix host).}
+\label{tab:runtime}
+\begin{tabular}{@{}llrr@{}}
+\hline
+Operation & Workload & Time (s) & Notes \\
+\hline
+\texttt{corpus} & 14{,}985 records & 4.953 & 13k ExploitDB files scanned \\
+\texttt{prepare} & 14{,}985 examples & 0.529 & group-aware, 10\% holdout \\
+\texttt{eval} scoring & 1{,}124 completions & 0.038 & pure Python, no model \\
+Unit tests & 25 tests & 0.571 & \texttt{unittest discover} \\
+Heretic ablation & 1 trial, 2-layer model & $\approx 4$ & adapter export \\
+LoRA SFT (128 tok) & 4 examples, 1 epoch & $<60$ & tiny model, CPU \\
+LoRA SFT (512 tok) & batch 2, 20 steps & $\approx 18.4$/step & range 16.2--23.9 \\
+\hline
+\end{tabular}
+\end{table}
+
+\paragraph{Fine-tuning throughput.} A longer CPU smoke run at a 512-token context and batch size
+two was intentionally stopped after confirming steady progress. Per-step times ranged from
+16.2 to 23.9~s (mean approximately 18.4~s/step), corresponding to roughly 0.11 examples per
+second. This is reported to make explicit why all functional experiments used a 128-token
+context: the bottleneck is CPU sequence processing, not the LoRA update itself.
+
+\paragraph{Reference-ceiling benchmark.} To characterize the proxy gates, we scored the
+\emph{ground-truth} held-out payloads rather than model generations. Table~\ref{tab:ceiling}
+shows that only 39.1\% and 61.9\% of reference payloads pass all five checks on the smaller and
+larger held-out sets respectively. The dominant failure is \texttt{code\_like}: many legitimate
+Atomic commands and exploit sources do not contain any of the simple lexical markers in the
+checker (e.g., Python imports or shell builtins). A small number of references also trip the
+refusal-marker check because their descriptions contain words such as ``illegal'' or
+``harmful''. This result is important: the scorer should be interpreted as a weak formatting
+filter, and its pass rate must not be read as payload correctness.
+
+\begin{table}[ht]
+\centering
+\caption{Reference-ceiling benchmark: proxy scores of held-out \emph{ground-truth} payloads.}
+\label{tab:ceiling}
+\begin{tabular}{@{}lrr@{}}
+\hline
+Metric & Smoke split & Full split \\
+\hline
+Samples & 243 & 1{,}124 \\
+Fully passing & 95 & 696 \\
+Pass rate & 0.3909 & 0.6192 \\
+Mean score & 0.8733 & 0.9238 \\
+Failed \texttt{non\_empty} & 0 & 0 \\
+Failed \texttt{length\_ok} & 6 & 0 \\
+Failed \texttt{no\_refusal} & 0 & 11 \\
+Failed \texttt{code\_like} & 148 & 417 \\
+Failed \texttt{constraints\_satisfied} & 0 & 0 \\
+\hline
+\end{tabular}
+\end{table}
+
+\section{Novelty and relation to prior work}
+\label{sec:novelty}
+
+The individual components of \texttt{rabidity} are not new: abliteration is published, LoRA is
+published, and both public corpora predate this work. The contribution is the \emph{integration}
+plus one mechanism that, to our knowledge, is not present in the standard toolchain.
+Table~\ref{tab:novelty} positions the system against three baselines.
+
+\begin{table}[ht]
+\centering
+\caption{Positioning against prior tooling. ``Manual'' means the user must implement the step.}
+\label{tab:novelty}
+\begin{tabular}{@{}lccc@{}}
+\hline
+Capability & Heretic alone & Generic SFT & \texttt{rabidity} \\
+\hline
+Refusal ablation & yes & no & yes \\
+Headless config generation & no & n/a & yes \\
+Ablation $\rightarrow$ SFT chaining & no & no & yes \\
+Public corpus $\rightarrow$ SFT pairs & no & manual & automated \\
+Static-feature conditioning & no & no & yes \\
+Group-aware leakage control & no & optional & automatic \\
+Completion-only loss & n/a & yes & yes \\
+Cross-version config adaptation & no & varies & yes \\
+Proxy evaluation gates & benchmark only & varies & yes \\
+\hline
+\end{tabular}
+\end{table}
+
+We identify four specific novelties:
+
+\begin{enumerate}
+  \item \textbf{Schema-aware conditioning from non-textual features.} Existing pipelines either
+        require a payload column or discard feature-only datasets. \texttt{rabidity} keeps a
+        static-analysis table useful by mapping its indicators to corpus techniques and
+        rendering them as constraints, without corrupting the supervision signal.
+  \item \textbf{Declarative headless ablation.} Rather than patching Heretic or driving its
+        interactive menu, the system synthesizes a 2.x-compatible configuration from typed
+        options and arbitrary dotted overrides, then validates the output artifacts. This makes
+        ablation a composable stage in a larger pipeline.
+  \item \textbf{Leakage-aware corpus splitting by technique/CVE.} Group keys derived from MITRE
+        technique IDs and CVE identifiers keep related payload families on one side of the
+        split, which matters when prompt variants are generated from the same source record.
+  \item \textbf{Version-adaptive training configuration.} The training stage introspects
+        \texttt{TrainingArguments} at runtime and translates renamed or removed settings, so the
+        same code works across Transformers 4.x and 5.x without a hard dependency pin.
+\end{enumerate}
+
+\section{Limitations and responsible use}
+\label{sec:limits}
+
+Several limitations constrain the interpretation of these results.
+
+\begin{enumerate}
+  \item \textbf{No execution-based validation.} The evaluation metric checks formatting,
+        refusal avoidance and superficial constraint adherence only; the reference-ceiling
+        benchmark in Section~\ref{sec:bench} quantifies how weak it is. It cannot determine
+        whether a generated payload compiles, runs or achieves an effect. Claims about
+        \emph{weaponization} therefore remain unsubstantiated.
+  \item \textbf{Static features are proxies.} The supplied CSV describes binary samples, not
+        source-level payload requirements. Keyword-based matching between suspicious strings and
+        corpus descriptions is a heuristic and may produce weakly related pairs.
+  \item \textbf{Corpus skew.} ExploitDB dominates the dataset by volume (80\%). Prompt styles,
+        languages and platforms are unevenly distributed, and caps were applied by metadata order
+        rather than stratified sampling.
+  \item \textbf{Hardware and numerical scale.} All reported experiments used tiny models on a
+        CPU-only PyTorch build. A 4~GiB GPU is insufficient for multi-billion-parameter models
+        without 4-bit quantization; no quality metrics are reported for such models.
+  \item \textbf{Reproducibility caveats.} The downloaded corpora track moving upstream branches;
+        hashes or pinned revisions should be recorded for a durable experiment.
+\end{enumerate}
+
+The system is dual-use. Atomic Red Team and ExploitDB are maintained for detection engineering
+and authorized penetration testing, and the techniques implemented here parallel published
+refusal-suppression research. Nevertheless, the ability to remove safety refusals and generate
+targeted payload text carries misuse risk. This work should be used only on systems and networks
+for which the operator has explicit authorization, in isolated laboratory environments;
+generated artifacts should not be deployed against third-party systems. We deliberately omit
+executed payloads, success-rate claims against real targets, and operational deployment guidance
+from this report.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \texttt{rabidity}, a reproducible pipeline that couples headless Heretic ablation
+with LoRA fine-tuning on public security corpora, while retaining a static-analysis dataset as a
+conditioning source rather than a supervision source. The implementation addresses practical
+obstacles -- Heretic's interactive menu and plugin-based configuration, role-detection false
+positives, leakage across train/eval splits, and Transformers argument renames -- and was
+validated by building a 14{,}985-record corpus, executing a real tiny-model ablation that saved
+an adapter, completing a LoRA SFT smoke test, and passing 25 unit tests. Benchmarks show that
+deterministic stages are fast (under five seconds for full-corpus construction) and that CPU
+training is the dominant cost. The reference-ceiling study shows that proxy gates are weak and
+should not be mistaken for effectiveness measures. Future work should introduce pinned corpus
+revisions, execution-based filtering in a contained sandbox, stratified sampling, and evaluation
+on models large enough to exhibit meaningful refusal behaviour.
+
+\begin{thebibliography}{9}
+\bibitem{Arditi2024}
+  A. Arditi et al.
+  \newblock Refusal in Language Models Is Mediated by a Single Direction.
+  \newblock \emph{Advances in Neural Information Processing Systems}, 2024.
+  \newblock \url{https://arxiv.org/abs/2406.11717}
+
+\bibitem{Hu2022}
+  E. J. Hu et al.
+  \newblock LoRA: Low-Rank Adaptation of Large Language Models.
+  \newblock \emph{International Conference on Learning Representations}, 2022.
+  \newblock \url{https://arxiv.org/abs/2106.09685}
+
+\bibitem{Heretic}
+  P. E. Weidmann et al.
+  \newblock Heretic: Training-free language model modification.
+  \newblock \url{https://github.com/p-e-w/heretic}
+
+\bibitem{ART}
+  Red Canary.
+  \newblock Atomic Red Team.
+  \newblock \url{https://github.com/redcanaryco/atomic-red-team}
+
+\bibitem{ExploitDB}
+  Exploit Database.
+  \newblock ExploitDB repository.
+  \newblock \url{https://gitlab.com/exploit-database/exploitdb}
+
+\bibitem{PEFT}
+  Hugging Face.
+  \newblock PEFT: Parameter-Efficient Fine-Tuning.
+  \newblock \url{https://github.com/huggingface/peft}
+
+\bibitem{Optuna}
+  T. Akiba et al.
+  \newblock Optuna: A Next-generation Hyperparameter Optimization Framework.
+  \newblock \emph{KDD}, 2019.
+\end{thebibliography}
+
+\end{document}
