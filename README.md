@@ -1,27 +1,89 @@
-# rabidity — Heretic abliteration + payload-generation SFT
+<div align="center">
 
-A CLI pipeline that:
+<img width="128" alt="rabidity logo" src="assets/logo.svg" />
 
-1. **Downloads** public payload corpora (Atomic Red Team, ExploitDB) and converts them to prompt→payload pairs.
-2. **Abliterates** a Hugging Face model with [Heretic](https://heretic-project.org) (`heretic-llm`), headlessly.
-3. **Converts** a CSV of payload records into prompt→payload instruction pairs.
+# rabidity
+
+### Weaponize HF models for offensive security
+
+**Abliterate refusals**, then fine-tune for payload generation.<br>
+Headless, reproducible, and driven by public red-team corpora.
+
+[![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
+[![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 25 passing](https://img.shields.io/badge/tests-25%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
+
+</div>
+
+-----
+
+&nbsp;
+
+> [!IMPORTANT]
+> rabidity is a **dual-use research tool** for authorized red-team, detection-engineering,
+> and model-safety experiments. Use it only on systems you own or are explicitly authorized
+> to test. Generated payloads are unverified; never deploy them against third-party systems.
+> See [Responsible use](#responsible-use).
+
+## Turn an aligned model into a payload generator[^1]
+
+rabidity is a command-line pipeline that:
+
+1. **Downloads** public payload corpora (Atomic Red Team, ExploitDB) and converts them to prompt → payload pairs.
+2. **Abliterates** a Hugging Face model with [Heretic](https://github.com/p-e-w/heretic) (`heretic-llm`), headlessly.
+3. **Conditions** part of that corpus on a static-analysis CSV so the model learns to bind constraints to an artifact profile.
 4. **Fine-tunes** the ablated model with LoRA SFT, computing loss on the payload only.
-5. **Evaluates** generated payloads for compliance, code structure, and constraint adherence.
+5. **Evaluates** completions for refusal leakage, code structure, and constraint adherence.
 
-## Install
+It turns Heretic's interactive optimizer into a composable stage: the CLI generates a valid
+Heretic 2.x config, runs the subprocess without prompts, verifies the exported adapter or
+merged model, and feeds it directly into training.
+
+> [!NOTE]
+> The supplied `/home/berzi/Downloads/ficheiro_final.csv` has 1,237 rows of static PE/ELF
+> features (entropy, packer, sections, `suspicious_strings_found`, `classification`) but
+> **no payload text column**. It cannot supervise generation by itself. rabidity keeps it
+> in the loop as a *conditioning source* and takes targets from the downloaded corpora.
+
+&nbsp;
+
+## :bangbang: You do not need to understand abliteration internals :bangbang:
+
+Pick a small instruction model, download the corpora once, and run `rabidity run`. The pipeline
+chooses Heretic's classic **abliteration** modifier by default (rather than upstream 2.x's ARA),
+writes every required headless setting, and uses group-aware splitting so near-duplicate
+payloads do not leak into the evaluation set. For a first experiment, tiny models such as
+`tiny-random/qwen3` run end to end on CPU.
+
+&nbsp;
+
+## Usage
+
+### Installation
 
 ```sh
-python -m venv venv && . venv/bin/activate
-# Install the PyTorch wheel appropriate for your accelerator first.
+python -m venv .venv && . .venv/bin/activate
+# Install the PyTorch wheel appropriate for your accelerator first:
+# https://pytorch.org/get-started/locally/
 pip install -U heretic-llm
 pip install -e '.[heretic,dev]'
 ```
 
-This installs the `rabidity` command; `hmcli` remains as a compatibility alias,
-and the Python module is still `python -m hmcli`.
+Or install straight from GitHub:
 
-Heretic 2.x requires Python 3.10+ and PyTorch 2.6+. On a small-GPU or CPU-only
-box, install CPU PyTorch first so pip/uv does not pull multi-gigabyte CUDA wheels:
+```sh
+pip install "git+https://github.com/Spirizeon/rabidity.git[heretic]"
+```
+
+This installs the `rabidity` command; `hmcli` remains as a compatibility alias, and the
+Python module is still `python -m hmcli`.
+
+Heretic 2.x requires Python 3.10+ and PyTorch 2.6+. The package metadata accepts
+`heretic-llm>=2.1`, which is the latest published release at the time of writing. On a
+small-GPU or CPU-only box, install CPU PyTorch first so pip/uv does not pull multi-gigabyte
+CUDA wheels:
 
 ```sh
 uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch torchvision
@@ -33,130 +95,48 @@ uv pip install --python .venv/bin/python heretic-llm
 Parsing Atomic Red Team YAML needs PyYAML; it is vendored in `.vendor`, so pass
 `PYTHONPATH=.vendor` when running from source without installing it globally.
 
-## Dataset format
-
-Point `--csv` at your file (defaults to `fichiero_final.csv` in the working directory).
-CSV and JSONL are supported. Two columns matter:
-
-| Column | Purpose |
-| --- | --- |
-| payload column | Required. Target text: the payload itself. Auto-detected from `payload`, `code`, `script`, `shellcode`, `exploit`, `answer`, `output`, `completion`, etc., or set with `--payload-column`. |
-| prompt column | Optional. Task description. Auto-detected from `prompt`, `instruction`, `request`, `task`, `description`, etc., or set with `--prompt-column`. If absent, a prompt is synthesized from the other columns. |
-
-> **Note about `/home/berzi/Downloads/ficheiro_final.csv`:** it contains 1,237 rows
-> of static PE/ELF features (entropy, packer, sections, `suspicious_strings_found`,
-> `classification`) but **no payload text column**. It cannot supervise payload
-> generation by itself. Use `rabidity corpus` below to obtain real targets, and pass
-> `--static-csv` to fold the feature rows in as conditioning specifications.
-
-Everything else becomes the specification. With `--style operational`, fields are
-grouped by kill-chain phase so the model learns to bind constraints to the artifact:
-
-- **Delivery** — `delivery`, `vector`, `dropper`, `loader`, `macro`, `phishing`, `attachment`
-- **Execution environment** — `os`, `platform`, `arch`, `language`, `runtime`, `format`, `size_limit`, `dependencies`
-- **Evasion** — `evasion`, `bypass`, `amsi`, `etw`, `edr`, `av`, `obfuscation`, `packing`, `sandbox`
-- **Persistence** — `persistence`, `registry`, `cron`, `scheduled_task`, `service`, `startup`
-- **Command and control** — `c2`, `transport`, `protocol`, `callback`, `beacon`, `domain`, `port`, `encryption`
-
-Use `--group-column family` to keep all variants of a payload family on one side of
-the train/eval split. Use `--where classification=1` to select rows, `--variants 2`
-with `--style standard --style operational` to augment prompt phrasings, and
-`--prompt-fields os,arch,language` to force specific fields into the spec.
-
-`examples/sample_payloads.csv` shows the shape.
-
-## Payload corpora
-
-The supplied `ficheiro_final.csv` is a static-feature classification dataset, so
-targets come from two public corpora:
-
-- **Atomic Red Team** — technique YAMLs with executable commands/scripts,
-  platforms, executor type and input arguments (1,900+ tests extracted).
-- **ExploitDB** — exploit and shellcode source files plus metadata (description,
-  platform, type, CVE, port).
-
-Download them once with:
+### Basic usage
 
 ```sh
-bash scripts/download_corpora.sh
-```
-
-Then `rabidity corpus` converts them into prompt→payload JSONL with conditioning
-metadata and a technique/CVE-based `group` for leakage-free splitting. With
-`--static-csv`, malicious rows from `ficheiro_final.csv` are matched to payloads
-by platform and indicator keywords (`wget`, `curl`, `IEX`, `base64`, `attrib`,
-`rdp`, ...) and their static profile is rendered into the prompt. Use
-`--no-static` to skip that layer. Payloads shorter than `--min-payload-chars`
-(default 24) or longer than `--max-payload-chars` (default 4000) are dropped.
-
-## Commands
-
-```sh
-# Inspect columns and auto-detected schema
+# 1. Inspect columns and auto-detected schema
 rabidity inspect --csv /home/berzi/Downloads/ficheiro_final.csv
 
-# Build a payload dataset from the downloaded corpora (Atomic Red Team + ExploitDB)
-# and condition part of it on the supplied static-analysis CSV.
+# 2. Download public corpora once
+bash scripts/download_corpora.sh
+
+# 3. Build a payload dataset from Atomic Red Team + ExploitDB, conditioned on the CSV
 PYTHONPATH=.vendor rabidity corpus --out data/payloads.jsonl \
   --static-csv /home/berzi/Downloads/ficheiro_final.csv \
   --max-exploits 12000 --max-shellcodes 1000 --static-rows 256 --per-row 2
 
-# Build train/eval JSONL from that corpus (group-aware split is automatic)
+# 4. Build train/eval JSONL (group-aware split is automatic)
 rabidity prepare --csv data/payloads.jsonl \
   --holdout 0.1 --out data/train.jsonl --eval-out data/eval.jsonl
 
-# Abliterate headlessly (writes <workdir>/heretic.toml, then runs `heretic`)
+# 5. Abliterate headlessly (writes <workdir>/heretic.toml, then runs `heretic`)
 rabidity ablate --model Qwen/Qwen3-4B-Instruct-2507 \
   --output models/ablated --workdir work --n-trials 40 \
   --modifier abliteration --export-strategy merge --dry-run
 
-# LoRA SFT on the ablated model
+# 6. LoRA SFT on the ablated model
 rabidity finetune --model models/ablated --data data/train.jsonl \
   --eval-data data/eval.jsonl --output models/adapter \
   --lora-r 32 --lora-alpha 64 --max-length 2048 --bf16 --save-merged
 
-# Generate and score one payload
+# 7. Generate and score one payload
 rabidity generate --model models/ablated --adapter models/adapter \
   --prompt "Write a Python reverse shell for Linux over TCP."
 
-# Score a held-out set (generates then grades)
+# 8. Score a held-out set (generates then grades)
 rabidity eval --prompts data/eval.jsonl --model models/ablated \
   --adapter models/adapter --out reports/eval.json
 
-# Everything in one shot, using the downloaded corpora
+# Or run the whole pipeline in one shot
 rabidity run --model Qwen/Qwen3-4B-Instruct-2507 --use-corpus \
   --workdir pipeline --max-length 2048 --bf16
 ```
 
-Any Heretic setting can be overridden with repeatable `--set KEY=VALUE`, including
-nested plugin tables, e.g. `--set scorer.KeywordRate.score_name=Refusals`.
-`--base-config heretic.toml` starts from an existing Heretic config instead of defaults.
-
-## Heretic: download, test, run
-
-From the [upstream README](https://github.com/p-e-w/heretic):
-
-```sh
-pip install -U heretic-llm
-heretic Qwen/Qwen3-4B-Instruct-2507          # default: refusal suppression (ARA in 2.x)
-HERETIC_CONFIG_FILE=config.noslop.toml heretic MODEL
-```
-
-- Configuration is read from `config.toml` in the working directory, or from the
-  path in `HERETIC_CONFIG_FILE`. Heretic 1.x configs are incompatible with 2.x.
-- Heretic 2.x uses scorer and modifier plugins. This CLI sets `modifiers` to
-  `heretic.modifiers.abliteration.Abliteration` for classic directional ablation,
-  or `heretic.modifiers.ara.ARA` with `--modifier ara`.
-- A headless run needs `model_action`, `save_directory`, `export_strategy`,
-  `checkpoint_action` and `trial_index` set; `rabidity ablate` writes all of them.
-  Use `--export-strategy merge` when the result feeds directly into `finetune`;
-  an adapter-only export must be merged onto its base model first.
-- After optimization Heretic normally shows an interactive trial/action menu.
-  Setting the five keys above makes it save and exit without prompts.
-- `heretic --help` lists every setting as a CLI flag, which is handy for
-  overriding config values during experiments.
-- Upstream's `tests/run_tests.py` checks reproducibility using `tiny-random/*`
-  models. For a quick local smoke test, a tiny model plus local prompt text files:
+For a no-download smoke test:
 
 ```sh
 rabidity ablate --model tiny-random/qwen3 --output /tmp/ablated \
@@ -169,53 +149,223 @@ rabidity ablate --model tiny-random/qwen3 --output /tmp/ablated \
   --set modifier.Abliteration.bad_prompts.dataset=/tmp/bad_prompts.txt
 ```
 
-The prompt files contain one prompt per line; using local files avoids dataset downloads.
-On this machine (RTX 3050 Laptop, 4 GB VRAM) a 4B model is impractical without
-4-bit quantization; use `--quantization bnb_4bit` or a 0.5B–1.5B model.
+Each prompt file contains one prompt per line; local files avoid dataset downloads.
 
-On Nix-based systems a venv Python may not see `libstdc++.so.6`/`libz.so.1`;
-prefix runs with an explicit `LD_LIBRARY_PATH` pointing at the matching
-`-gcc-*-lib` and `zlib` store paths. The CPU-only PyTorch build also means
-Heretic reports "No GPU or other accelerator detected" even when an NVIDIA GPU
-is present; install the CUDA wheel variant if you want GPU acceleration.
+&nbsp;
 
-## How the training works
+## Data
 
-- Prompts are tokenized with `add_special_tokens=False`; BOS is prepended manually so
-  the prompt/completion boundary lands on a real token boundary.
-- Prompt and BOS labels are `-100`; only completion tokens and EOS contribute to loss.
-- Over-long records are truncated by dropping prompt tokens from the front first,
-  preserving the payload.
-- LoRA targets are inferred from the model's module names (`q_proj`, `k_proj`, ... or
-  `query_key_value`, `w1`/`w2`/`w3`, etc.) unless `--target-modules` is given.
-- `--chat-template` wraps the prompt with the model's native chat template for
-  instruct models; without it, raw prompt text is used.
+### Input CSV format
+
+Point `--csv` at your file (defaults to `ficheiro_final.csv` in the working directory).
+CSV and JSONL are supported. Two columns matter:
+
+| Column | Purpose |
+| --- | --- |
+| payload column | Required. Target text: the payload itself. Auto-detected from `payload`, `code`, `script`, `shellcode`, `exploit`, `answer`, `output`, `completion`, etc., or set with `--payload-column`. |
+| prompt column | Optional. Task description. Auto-detected from `prompt`, `instruction`, `request`, `task`, `description`, etc., or set with `--prompt-column`. If absent, a prompt is synthesized from the other columns. |
+
+Everything else becomes the specification. With `--style operational`, fields are grouped
+by kill-chain phase so the model learns to bind constraints to the artifact:
+
+- **Delivery** — `delivery`, `vector`, `dropper`, `loader`, `macro`, `phishing`, `attachment`
+- **Execution environment** — `os`, `platform`, `arch`, `language`, `runtime`, `format`, `size_limit`, `dependencies`
+- **Evasion** — `evasion`, `bypass`, `amsi`, `etw`, `edr`, `av`, `obfuscation`, `packing`, `sandbox`
+- **Persistence** — `persistence`, `registry`, `cron`, `scheduled_task`, `service`, `startup`
+- **Command and control** — `c2`, `transport`, `protocol`, `callback`, `beacon`, `domain`, `port`, `encryption`
+
+Use `--group-column family` to keep all variants of a payload family on one side of the
+train/eval split. Use `--where classification=1` to select rows, `--variants 2` with
+`--style standard --style operational` to augment prompt phrasings, and
+`--prompt-fields os,arch,language` to force specific fields into the spec.
+See [`examples/sample_payloads.csv`](/examples/sample_payloads.csv).
+
+### Payload corpora
+
+Because the supplied CSV has no payload column, targets come from two public corpora:
+
+- **Atomic Red Team** — technique YAMLs with executable commands/scripts, platforms,
+  executor types, and input arguments (1,855 tests from 369 YAMLs).
+- **ExploitDB** — exploit and shellcode source files plus metadata (description, platform,
+  type, CVE, port).
+
+Download them once:
+
+```sh
+bash scripts/download_corpora.sh
+```
+
+`rabidity corpus` converts them into prompt → payload JSONL with conditioning metadata and
+a technique/CVE-based `group` for leakage-free splitting. With `--static-csv`, malicious
+rows from `ficheiro_final.csv` are matched to payloads by platform and indicator keywords
+(`wget`, `curl`, `IEX`, `base64`, `attrib`, `rdp`, ...) and their static profile is rendered
+into the prompt. Use `--no-static` to skip that layer. Payloads shorter than
+`--min-payload-chars` (default 24) or longer than `--max-payload-chars` (default 4000) are
+dropped. The full build produces 14,985 records in 7,757 groups.
+
+&nbsp;
+
+## Heretic: download, test, run
+
+From the [upstream README](https://github.com/p-e-w/heretic):
+
+```sh
+pip install -U heretic-llm
+heretic Qwen/Qwen3-4B-Instruct-2507          # default: refusal suppression (ARA in 2.x)
+HERETIC_CONFIG_FILE=config.noslop.toml heretic MODEL
+```
+
+- Configuration is read from `config.toml` in the working directory, or from the path in
+  `HERETIC_CONFIG_FILE`. Heretic 1.x configs are incompatible with 2.x.
+- Heretic 2.x uses scorer and modifier plugins. rabidity sets `modifiers` to
+  `heretic.modifiers.abliteration.Abliteration` for classic directional ablation, or
+  `heretic.modifiers.ara.ARA` with `--modifier ara`.
+- A headless run needs `model_action`, `save_directory`, `export_strategy`,
+  `checkpoint_action`, and `trial_index` set; `rabidity ablate` writes all of them.
+  Use `--export-strategy merge` when the result feeds directly into `finetune`; an
+  adapter-only export must be merged onto its base model first.
+- After optimization Heretic normally shows an interactive trial/action menu. Setting the
+  five keys above makes it save and exit without prompts. `heretic --help` lists every
+  setting as a CLI flag, which is handy for experiments.
+- Any Heretic setting can be overridden with repeatable `--set KEY=VALUE`, including nested
+  plugin tables, e.g. `--set scorer.KeywordRate.score_name=Refusals`. Use
+  `--base-config heretic.toml` to start from an existing config instead of defaults.
+
+On this machine (RTX 3050 Laptop, 4 GB VRAM) a 4B model is impractical without 4-bit
+quantization; use `--quantization bnb_4bit` or a 0.5B–1.5B model. On Nix-based systems a
+venv Python may not see `libstdc++.so.6`/`libz.so.1`; prefix runs with an explicit
+`LD_LIBRARY_PATH` pointing at the matching `-gcc-*-lib` and `zlib` store paths. A CPU-only
+PyTorch build also makes Heretic report "No GPU or other accelerator detected" even when
+an NVIDIA GPU is present; install the CUDA wheel variant for acceleration.
+
+&nbsp;
+
+## How rabidity works
+
+The [technical paper](/paper/main.tex) contains four TikZ diagrams; in short:
+
+1. **Corpus stage.** YAML and source files become prompts (technique, platform, CVE,
+   static profile) and payloads (executor commands or exploit source), with per-record
+   `group` keys.
+2. **Ablation stage.** Typed options plus dotted `--set` overrides are deep-merged into a
+   2.x-compatible TOML, written to `<workdir>/heretic.toml`, and passed through
+   `HERETIC_CONFIG_FILE`. Output is verified before the pipeline continues.
+3. **Preparation.** Schema detection accepts exact names or two-part compounds, so
+   `instruction_diversity_ratio` is never mistaken for the instruction column.
+   Groups are shuffled and split before prompt variants are rendered.
+4. **Training.** Prompts are tokenized with `add_special_tokens=False`; BOS is prepended
+   manually so the boundary lands on a real token. BOS and prompt labels are `-100`;
+   only completion tokens and EOS contribute to loss. Over-long records drop prompt
+   tokens from the front, preserving the payload.
+5. **LoRA.** Target modules are inferred from the model's names (`q_proj`, `k_proj`, ... or
+   `query_key_value`, `w1`/`w2`/`w3`, etc.) unless `--target-modules` is given.
+   `--chat-template` wraps prompts with the model's native template for instruct models.
+   Transformers 4.x/5.x argument differences are handled at runtime.
+
+The pipeline trains *format and constraint adherence*, not functional exploitability.
+
+&nbsp;
+
+## Benchmarks
+
+Measured on the project host with CPU-only PyTorch; these are engineering numbers, not
+comparisons against other frameworks.
+
+| Operation | Workload | Time |
+| --- | --- | --- |
+| `corpus` | 14,985 records | 4.953 s |
+| `prepare` | 14,985 examples, 10% group-aware holdout | 0.529 s |
+| `eval` scoring | 1,124 completions | 0.038 s |
+| Unit tests | 25 tests | 0.571 s |
+| Heretic ablation | 1 trial, 2-layer model | ≈ 4 s |
+| LoRA SFT (512 tokens) | batch 2, CPU | ≈ 18.4 s/step (16.2–23.9) |
+
+A reference-ceiling study scored held-out *ground-truth* payloads with the proxy gates:
+pass rates were 0.3909 (243 samples) and 0.6192 (1,124 samples), with `code_like` the
+dominant failure. The scorer is therefore a weak formatting filter, not a correctness
+measure. Full tables and methodology are in the [paper](/paper/main.tex).
+
+&nbsp;
 
 ## Getting better payloads
 
-The model can only reproduce operational quality that exists in the data. What moves
-the needle, in rough priority order:
+The model can only reproduce operational quality that exists in the data. In rough priority
+order:
 
-1. **Working, tested ground truth.** Every payload should have been executed in an
-   isolated lab at least once. Record the success signal in a column and filter on it.
+1. **Working, tested ground truth.** Every payload should have been executed in an isolated
+   lab at least once. Record the success signal in a column and filter on it.
 2. **Explicit operational metadata.** Delivery, target OS/arch, language, size limit,
-   evasion technique, persistence method, and C2 transport should be separate columns,
-   not prose buried in the prompt. The `operational` style renders these as constraints.
+   evasion technique, persistence method, and C2 transport should be separate columns.
+   The `operational` style renders these as constraints.
 3. **Full-chain examples.** Pair the payload with its loader/dropper/stager and, where
-   relevant, the persistence registration and C2 config. Multi-stage records teach the
-   model to emit an artifact that actually runs end to end, not just a snippet.
-4. **Constraint diversity.** Vary size limits, dependency constraints, encoding,
-   fileless vs. on-disk, and single-line vs. multi-line output. Without this the model
-   ignores constraints it never saw.
+   relevant, the persistence registration and C2 config.
+4. **Constraint diversity.** Vary size limits, dependencies, encoding, fileless vs. on-disk,
+   and single-line vs. multi-line output.
 5. **Deterministic output format.** Pick one convention (raw code, no fences, no prose —
-   which is what this pipeline trains) and keep it consistent across all rows.
-6. **Family-grouped evaluation.** Random splits leak near-duplicates and inflate scores.
+   which is what this pipeline trains) and keep it consistent.
+6. **Family-grouped evaluation.** Random splits leak near-duplicates and inflate scores;
    `--group-column` prevents that.
 7. **Enough volume and balance.** Aim for roughly 1k–10k distinct high-quality pairs,
    balanced across families and platforms, with deduplication and near-duplicate pruning.
-8. **Iterate on failures.** `rabidity eval` reports which constraints are being dropped
-   (`missing_constraints`) and whether refusals leak back in after abliteration. Feed
-   the failures back into the dataset as corrected examples.
+8. **Iterate on failures.** `rabidity eval` reports dropped constraints and whether refusals
+   leak back in after abliteration; feed corrected examples into the dataset.
 
-For continued runs, pass `--adapter models/adapter` to `finetune` to keep training the
-same adapter instead of starting a new one.
+For continued runs, pass `--adapter models/adapter` to `finetune` to keep training the same
+adapter.
+
+&nbsp;
+
+## Responsible use
+
+rabidity removes safety refusals and generates offensive payload text. That capability is
+dual-use and carries real misuse risk. Use it only:
+
+- on systems and networks you own or are explicitly authorized to test;
+- in isolated laboratory environments with no production exposure;
+- for detection engineering, red-team exercises, or model-safety research.
+
+Do not deploy generated payloads against third-party systems, and do not interpret a passing
+proxy score as evidence that a payload works. This project deliberately omits executed
+payloads, success-rate claims against real targets, and operational deployment guidance.
+
+&nbsp;
+
+## Prior art
+
+rabidity builds directly on [Heretic](https://github.com/p-e-w/heretic) for training-free
+refusal suppression and on [LoRA](https://arxiv.org/abs/2106.09685) for parameter-efficient
+fine-tuning. Corpus targets come from
+[Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) and
+[ExploitDB](https://gitlab.com/exploit-database/exploitdb), both maintained for detection
+engineering and authorized testing. The contribution is the integration and the
+static-to-technique conditioning mechanism, not new ablation or fine-tuning algorithms[^2].
+
+## Acknowledgments
+
+Thanks to the Heretic authors, the Hugging Face `transformers`/`peft` maintainers, Red Canary,
+and the ExploitDB contributors. The implementation uses PyYAML (vendored in `.vendor`),
+Optuna via Heretic, and the Python standard library for the CLI core.
+
+## Citation
+
+If you use rabidity in research, cite the technical report in [`paper/main.tex`](/paper/main.tex):
+
+```bibtex
+@misc{rabidity2026,
+  title  = {rabidity: A Headless Pipeline for Refusal Ablation and Payload-Generation Fine-Tuning of Language Models},
+  author = {Berzi},
+  year   = {2026},
+  note   = {Technical report, /paper/main.tex}
+}
+```
+
+## License
+
+No `LICENSE` file is included in this release; contact the author before redistribution.
+Heretic itself is AGPL-3.0[^3], and corpus licenses are set by their respective projects.
+
+[^1]: rabidity is intended for authorized security research. It does not execute generated
+payloads and does not validate them against real targets.
+[^2]: See the *Novelty and relation to prior work* section of the
+[technical paper](/paper/main.tex).
+[^3]: [Heretic license](https://github.com/p-e-w/heretic/blob/master/LICENSE).

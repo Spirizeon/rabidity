@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-heretic = ["heretic-llm>=2.2"]
+heretic = ["heretic-llm>=2.1"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
