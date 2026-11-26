@@ -1,6 +1,7 @@
 <div align="center">
 
-<img width="128" alt="rabidity logo" src="assets/logo.svg" />
+
+<img width="128" alt="canvas" src="https://github.com/user-attachments/assets/39b52ceb-2248-47e8-b4bb-bca8fee4e891" />
 
 # rabidity
 
