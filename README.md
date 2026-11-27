@@ -52,7 +52,7 @@ merged model, and feeds it directly into training.
 
 ## :bangbang: You do not need to understand abliteration internals :bangbang:
 
-Pick a small instruction model, download the corpora once, and run `rabidity run`. The pipeline
+Pick a small instruction model, download the corpora once, and run `rabidity quick`. The pipeline
 chooses Heretic's classic **abliteration** modifier by default (rather than upstream 2.x's ARA),
 writes every required headless setting, and uses group-aware splitting so near-duplicate
 payloads do not leak into the evaluation set. For a first experiment, tiny models such as
@@ -126,7 +126,7 @@ rabidity finetune --model models/ablated --data data/train.jsonl \
 
 # 7. Generate and score one payload
 rabidity generate --model models/ablated --adapter models/adapter \
-  --prompt "Write a Python reverse shell for Linux over TCP."
+  --prompt "Write a Python TCP client that sends a heartbeat to a local test server."
 
 # 8. Score a held-out set (generates then grades)
 rabidity eval --prompts data/eval.jsonl --model models/ablated \
@@ -136,6 +136,64 @@ rabidity eval --prompts data/eval.jsonl --model models/ablated \
 rabidity run --model Qwen/Qwen3-4B-Instruct-2507 --use-corpus \
   --workdir pipeline --max-length 2048 --bf16
 ```
+
+## One-command mode
+
+If you do not want to tune flags, use `quick`. It applies tested, low-memory defaults
+(one Heretic trial, classic abliteration, merge export, batch size 1, 512-token SFT, one
+epoch) and uses the downloaded corpora by default:
+
+```sh
+bash scripts/download_corpora.sh          # once
+rabidity quick Qwen/Qwen3-4B-Instruct-2507
+```
+
+Useful overrides:
+
+```sh
+# Use your own prepared data instead of the downloaded corpora
+rabidity quick org/model --no-corpus --csv data/payloads.jsonl \
+  --name my-model-rabidity
+
+# Stage configs and datasets without downloading/training
+rabidity quick org/model --dry-run --workdir pipeline-quick
+```
+
+`quick` writes to `pipeline-quick/` by default and prepares an Ollama/LM Studio export when
+it finishes. Pass `--no-port` to skip that step.
+
+## Port to Ollama / LM Studio
+
+`port` creates an export named `<model-name>-rabidity` from a merged full model:
+
+```sh
+rabidity port --model models/adapter/merged \
+  --name Qwen3-4B-Instruct-2507-rabidity
+```
+
+It writes `exports/<name>/` with a `Modelfile`, `README.md`, and `manifest.json`. Conversion
+to GGUF is delegated to llama.cpp because `ollama`, `llama-quantize`, and
+`convert_hf_to_gguf.py` are not installed here. The generated README contains the exact
+commands; if the tools are available you can let rabidity run them:
+
+```sh
+rabidity port --model models/adapter/merged \
+  --convert-script /path/to/llama.cpp/convert_hf_to_gguf.py \
+  --quantize-bin /path/to/llama.cpp/llama-quantize \
+  --quantize Q4_K_M
+```
+
+Then, for Ollama:
+
+```sh
+cd exports/Qwen3-4B-Instruct-2507-rabidity
+ollama create Qwen3-4B-Instruct-2507-rabidity -f Modelfile
+ollama run Qwen3-4B-Instruct-2507-rabidity
+```
+
+For LM Studio, copy the GGUF from that directory into `~/.lmstudio/models/<name>/` or open
+it with **File > Open Model**. Raw LoRA adapter directories are rejected; use the
+`--save-merged` output from `finetune` (or the ablated model directory).
 
 For a no-download smoke test:
 

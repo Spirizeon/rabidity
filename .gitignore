@@ -12,3 +12,9 @@ adapter/
 *.jsonl
 !examples/*.jsonl
 checkpoints/
+pipeline-quick/
+exports/
+work/
+out.cpp
+*.gguf
+src/*.egg-info/

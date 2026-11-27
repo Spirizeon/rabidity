@@ -30,6 +30,7 @@ from .data import (
 from .heretic import AblationOptions, HereticError, ablate, parse_overrides
 from .train import TrainingError, TrainingOptions, train
 from .evaluate import EvaluationError, EvaluationOptions, evaluate, generate_completions, write_report
+from .port import PortError, PortOptions, build_port, derive_name
 from .data import Example
 
 
@@ -332,6 +333,82 @@ def _strip_fences(text: str) -> str:
     return _extract_payload(text)
 
 
+def cmd_port(args: argparse.Namespace) -> int:
+    manifest = build_port(
+        PortOptions(
+            model=args.model,
+            name=args.name,
+            out=args.out,
+            format=args.format,
+            quantize=args.quantize,
+            gguf=args.gguf,
+            convert_script=args.convert_script,
+            quantize_bin=args.quantize_bin,
+        )
+    )
+    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_quick(args: argparse.Namespace) -> int:
+    """Run the whole pipeline with tested, low-config defaults."""
+    model = args.model_option or args.model
+    if not model:
+        raise EvaluationError("provide a MODEL argument or --model")
+    argv = [
+        "run",
+        "--model", model,
+        "--workdir", str(args.workdir),
+        "--n-trials", "1",
+        "--modifier", "abliteration",
+        "--export-strategy", "merge",
+        "--batch-size", "1",
+        "--train-batch-size", "2",
+        "--grad-accum", "1",
+        "--max-length", "512",
+        "--lora-r", "8",
+        "--lora-alpha", "16",
+        "--epochs", "1",
+        "--logging-steps", "1",
+        "--save-merged",
+        "--max-new-tokens", "256",
+    ]
+    if args.no_corpus:
+        if args.csv:
+            argv += ["--csv", str(args.csv)]
+    else:
+        argv += ["--use-corpus", "--static-csv", str(args.static_csv)]
+        if args.csv:
+            argv += ["--csv", str(args.csv)]
+    if args.dry_run:
+        argv.append("--dry-run")
+
+    result = main(argv)
+    if result != 0:
+        return result
+    if args.no_port:
+        return 0
+
+    merged = args.workdir / "adapter" / "merged"
+    source = merged if merged.is_dir() else args.workdir / "ablated"
+    if not source.exists():
+        print(f"[quick] no model at {source}; skipped port", file=sys.stderr)
+        return 0
+
+    manifest = build_port(
+        PortOptions(
+            model=str(source),
+            name=args.name or derive_name(model),
+            out=args.port_out,
+        )
+    )
+    print(
+        "[quick] prepared export:",
+        json.dumps({key: manifest[key] for key in ("name", "modelfile", "ollama_command")}, ensure_ascii=False),
+    )
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     workdir = args.workdir
     workdir.mkdir(parents=True, exist_ok=True)
@@ -455,6 +532,34 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--device")
     generate.set_defaults(handler=cmd_generate)
 
+    port_parser = subparsers.add_parser(
+        "port", help="prepare an Ollama/LM Studio export named <model-name>-rabidity"
+    )
+    port_parser.add_argument("--model", required=True, help="merged model directory or HF model ID")
+    port_parser.add_argument("--name", help="export name; default is <model-name>-rabidity")
+    port_parser.add_argument("--out", type=Path, default=Path("exports"), help="parent export directory")
+    port_parser.add_argument("--format", choices=("ollama", "lmstudio", "both"), default="both")
+    port_parser.add_argument("--quantize", help="llama.cpp quantization level, e.g. Q4_K_M")
+    port_parser.add_argument("--gguf", type=Path, help="use an existing GGUF instead of converting")
+    port_parser.add_argument("--convert-script", type=Path, help="path to convert_hf_to_gguf.py")
+    port_parser.add_argument("--quantize-bin", type=Path, help="path to the llama-quantize executable")
+    port_parser.set_defaults(handler=cmd_port)
+
+    quick = subparsers.add_parser(
+        "quick", help="one-command pipeline with tested defaults (no config tweaks)"
+    )
+    quick.add_argument("model", nargs="?", help="Hugging Face model ID or local path")
+    quick.add_argument("--model", dest="model_option", help="same as the positional MODEL argument")
+    quick.add_argument("--workdir", type=Path, default=Path("pipeline-quick"))
+    quick.add_argument("--csv", type=Path, help="input data when --no-corpus is used")
+    quick.add_argument("--no-corpus", action="store_true", help="use --csv instead of downloaded corpora")
+    quick.add_argument("--static-csv", type=Path, default=DEFAULT_STATIC_CSV)
+    quick.add_argument("--name", help="export name; default is <model-name>-rabidity")
+    quick.add_argument("--port-out", type=Path, default=Path("exports"))
+    quick.add_argument("--no-port", action="store_true", help="skip Ollama/LM Studio export")
+    quick.add_argument("--dry-run", action="store_true", help="stage the pipeline without training")
+    quick.set_defaults(handler=cmd_quick)
+
     run = subparsers.add_parser("run", help="prepare, ablate, fine-tune and evaluate")
     run.add_argument("--workdir", type=Path, default=Path("pipeline"))
     _add_prepare_args(run, default_out=Path("train.jsonl"))
@@ -476,7 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (DataError, CorpusError, HereticError, TrainingError, EvaluationError) as error:
+    except (DataError, CorpusError, HereticError, TrainingError, EvaluationError, PortError) as error:
         print(f"hmcli: error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
