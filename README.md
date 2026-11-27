@@ -13,7 +13,7 @@ Headless, reproducible, and driven by public red-team corpora.
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 25 passing](https://img.shields.io/badge/tests-25%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 29 passing](https://img.shields.io/badge/tests-29%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
 
 </div>
