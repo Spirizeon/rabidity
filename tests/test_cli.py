@@ -76,6 +76,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((root / "heretic.toml").is_file())
 
+    def test_ablate_dry_run_with_offload_folder_uses_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run_cli(
+                "ablate",
+                "--model",
+                "org/model",
+                "--output",
+                root / "ablated",
+                "--workdir",
+                root,
+                "--offload-folder",
+                root / "offload",
+                "--dry-run",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("hmcli._heretic_launcher", result.stdout)
+
     def test_finetune_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

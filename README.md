@@ -13,7 +13,7 @@ Headless, reproducible, and driven by public red-team corpora.
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 29 passing](https://img.shields.io/badge/tests-29%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 30 passing](https://img.shields.io/badge/tests-30%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
 
 </div>
@@ -289,13 +289,19 @@ HERETIC_CONFIG_FILE=config.noslop.toml heretic MODEL
 - Any Heretic setting can be overridden with repeatable `--set KEY=VALUE`, including nested
   plugin tables, e.g. `--set scorer.KeywordRate.score_name=Refusals`. Use
   `--base-config heretic.toml` to start from an existing config instead of defaults.
+- MoE checkpoints such as `Qwen3-Coder-30B-A3B-Instruct` can trigger disk offload, which
+  needs a folder to re-save expert weights. Pass `--offload-folder work/offload` to
+  `ablate`, `run`, or `quick`; rabidity launches Heretic through a shim that supplies that
+  folder to `from_pretrained`.
 
 On this machine (RTX 3050 Laptop, 4 GB VRAM) a 4B model is impractical without 4-bit
 quantization; use `--quantization bnb_4bit` or a 0.5B–1.5B model. On Nix-based systems a
 venv Python may not see `libstdc++.so.6`/`libz.so.1`; prefix runs with an explicit
 `LD_LIBRARY_PATH` pointing at the matching `-gcc-*-lib` and `zlib` store paths. A CPU-only
 PyTorch build also makes Heretic report "No GPU or other accelerator detected" even when
-an NVIDIA GPU is present; install the CUDA wheel variant for acceleration.
+an NVIDIA GPU is present; install the CUDA wheel variant for acceleration. Qwen3-Coder-30B
+needs far more RAM/VRAM than this host provides; `--offload-folder` fixes the MoE loading
+error but not the underlying memory requirement.
 
 &nbsp;
 

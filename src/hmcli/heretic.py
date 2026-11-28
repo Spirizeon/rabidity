@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -36,6 +37,7 @@ class AblationOptions:
     max_shard_size: str = "5GB"
     batch_size: int | None = None
     seed: int | None = None
+    offload_folder: Path | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -213,8 +215,22 @@ def ablate(
     config = build_config(options, base)
     config_path = options.workdir / "heretic.toml"
     write_config(config, config_path)
-    executable = find_heretic(heretic_bin) if not dry_run else (heretic_bin or "heretic")
-    command = [executable]
+
+    env = os.environ.copy()
+    env["HERETIC_CONFIG_FILE"] = str(config_path.resolve())
+
+    if options.offload_folder is not None:
+        offload = options.offload_folder.expanduser().resolve()
+        if not dry_run:
+            offload.mkdir(parents=True, exist_ok=True)
+        env["RABIDITY_OFFLOAD_FOLDER"] = str(offload)
+        src_root = Path(__file__).resolve().parents[1]
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(src_root), env["PYTHONPATH"]] if env.get("PYTHONPATH") else [str(src_root)]
+        )
+        command = [sys.executable, "-m", "hmcli._heretic_launcher"]
+    else:
+        command = [find_heretic(heretic_bin) if not dry_run else (heretic_bin or "heretic")]
 
     if dry_run:
         print(f"[dry-run] cd {options.workdir}")
@@ -222,12 +238,10 @@ def ablate(
         return options.output, config_path
 
     options.output.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["HERETIC_CONFIG_FILE"] = str(config_path.resolve())
     try:
         completed = subprocess.run(command, cwd=options.workdir, env=env, check=False)
     except OSError as error:
-        raise HereticError(f"could not execute {executable}: {error}") from error
+        raise HereticError(f"could not execute {command[0]}: {error}") from error
     if completed.returncode != 0:
         raise HereticError(f"Heretic exited with status {completed.returncode}")
     return verify_output(options.output), config_path

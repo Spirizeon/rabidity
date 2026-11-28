@@ -112,6 +112,11 @@ def _add_ablation_args(parser: argparse.ArgumentParser, *, for_run: bool = False
     parser.add_argument("--checkpoint-action", choices=("restart", "continue"), default="restart")
     parser.add_argument("--max-shard-size", default="5GB")
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument(
+        "--offload-folder",
+        type=Path,
+        help="directory for disk-offloaded weights (needed by MoE models such as Qwen3-Coder)",
+    )
     if not for_run:
         parser.add_argument("--seed", type=int)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="extra Heretic setting")
@@ -268,6 +273,7 @@ def cmd_ablate(args: argparse.Namespace) -> int:
         max_shard_size=args.max_shard_size,
         batch_size=args.batch_size,
         seed=args.seed,
+        offload_folder=args.offload_folder,
         extra=parse_overrides(args.set),
     )
     model_dir, config_path = ablate(
@@ -373,6 +379,8 @@ def cmd_quick(args: argparse.Namespace) -> int:
         "--save-merged",
         "--max-new-tokens", "256",
     ]
+    if args.offload_folder:
+        argv += ["--offload-folder", str(args.offload_folder)]
     if args.no_corpus:
         if args.csv:
             argv += ["--csv", str(args.csv)]
@@ -440,6 +448,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             max_shard_size=args.max_shard_size,
             batch_size=args.batch_size,
             seed=args.seed,
+            offload_folder=args.offload_folder,
             extra=parse_overrides(args.set),
         )
         model, _ = ablate(
@@ -556,6 +565,11 @@ def build_parser() -> argparse.ArgumentParser:
     quick.add_argument("--static-csv", type=Path, default=DEFAULT_STATIC_CSV)
     quick.add_argument("--name", help="export name; default is <model-name>-rabidity")
     quick.add_argument("--port-out", type=Path, default=Path("exports"))
+    quick.add_argument(
+        "--offload-folder",
+        type=Path,
+        help="directory for disk-offloaded weights (MoE models such as Qwen3-Coder)",
+    )
     quick.add_argument("--no-port", action="store_true", help="skip Ollama/LM Studio export")
     quick.add_argument("--dry-run", action="store_true", help="stage the pipeline without training")
     quick.set_defaults(handler=cmd_quick)
