@@ -162,6 +162,20 @@ rabidity quick org/model --dry-run --workdir pipeline-quick
 `quick` writes to `pipeline-quick/` by default and prepares an Ollama/LM Studio export when
 it finishes. Pass `--no-port` to skip that step.
 
+### Model-specific build scripts
+
+Ready-to-run pipelines that download the public corpora, ablate, fine-tune, and export:
+
+| Script | Model | RTX 3050 4 GB |
+| --- | --- | --- |
+| `testme-qwen25-coder.sh` | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | Recommended |
+| `testme-deepseek-coder-6.7b.sh` | `deepseek-ai/deepseek-coder-6.7b-instruct` | Not recommended; needs ~14 GB VRAM |
+| `testme.sh` | `Qwen/Qwen3-Coder-30B-A3B-Instruct` | Not recommended; MoE/offload needs a large machine |
+
+The DeepSeek script refuses on GPUs below 12 GB unless `ALLOW_LOW_VRAM=1` is set. None of
+these scripts contains a generation prompt: import the exported model into Ollama and prompt
+it there.
+
 ## Port to Ollama / LM Studio
 
 `port` creates an export named `<model-name>-rabidity` from a merged full model:
