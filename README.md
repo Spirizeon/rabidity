@@ -192,7 +192,7 @@ Ready-to-run pipelines that download the public corpora, ablate, fine-tune, and 
 
 | Script | Model | RTX 3050 4 GB |
 | --- | --- | --- |
-| `testme-qwen25-coder.sh` | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | Recommended |
+| `testme-qwen25-coder.sh` | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | Recommended; uses 4-bit ablation |
 | `testme-deepseek-coder-6.7b.sh` | `deepseek-ai/deepseek-coder-6.7b-instruct` | Not recommended; needs ~14 GB VRAM |
 | `testme.sh` | `Qwen/Qwen3-Coder-30B-A3B-Instruct` | Not recommended; MoE/offload needs a large machine |
 

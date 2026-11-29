@@ -27,7 +27,9 @@ MAX_LENGTH="${MAX_LENGTH:-512}"
 LORA_R="${LORA_R:-8}"
 LORA_ALPHA="${LORA_ALPHA:-16}"
 EPOCHS="${EPOCHS:-1}"
-QUANTIZATION="${QUANTIZATION:-none}"
+# RTX 3050 4 GB cannot hold the 1.5B model in bf16 during Heretic analysis;
+# 4-bit ablation keeps it at ~1.1 GB VRAM and still exports a full-precision merge.
+QUANTIZATION="${QUANTIZATION:-bnb_4bit}"
 DEVICE_MAP="${DEVICE_MAP:-}"
 
 export PYTHONUNBUFFERED=1
