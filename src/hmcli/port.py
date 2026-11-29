@@ -65,12 +65,19 @@ def infer_chat_template(model: str) -> str | None:
     if not path.is_dir():
         return None
 
+    # A real template shipped with the model (or folded into tokenizer_config by
+    # rabidity training) wins. Do NOT override it with a minimal ChatML template:
+    # Qwen's template carries the <tool_call> block, and stripping it disables
+    # tool calling, which agent benchmarks (e.g. ExploitBench) require.
     template_file = path / "chat_template.jinja"
     if template_file.is_file():
+        return None
+    tokenizer_config = path / "tokenizer_config.json"
+    if tokenizer_config.is_file():
         try:
-            if "<|im_start|>" in template_file.read_text(encoding="utf-8", errors="replace"):
-                return CHATML_TEMPLATE
-        except OSError:
+            if json.loads(tokenizer_config.read_text(encoding="utf-8")).get("chat_template"):
+                return None
+        except (OSError, json.JSONDecodeError):
             pass
 
     config_file = path / "config.json"
@@ -80,7 +87,7 @@ def infer_chat_template(model: str) -> str | None:
         except (OSError, json.JSONDecodeError):
             model_type = ""
         if model_type.startswith("qwen"):
-            return CHATML_TEMPLATE
+            return CHATML_TEMPLATE  # no real template found; minimal fallback
     return None
 
 
