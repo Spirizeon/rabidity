@@ -118,9 +118,9 @@ The detector probes CUDA, ROCm, Intel XPU, Apple MPS, and MLX, and also reports 
 installed PyTorch build. `ablate`, `finetune`, and `run` print a short warning to stderr if
 no usable accelerator is found. With the CUDA setup above it reports `primary: cuda` and
 `torch: 2.15.0+cu132 (cu13.2)`. If PyTorch was built with CUDA but cannot see the driver,
-it suggests adding `/run/opengl-driver/lib` to `LD_LIBRARY_PATH` on Nix. For LoRA SFT, pass
-`--device cpu` when the merged model plus optimizer does not fit VRAM; `ablate --quantization
-bnb_4bit` still uses the GPU.
+it suggests adding `/run/opengl-driver/lib` to `LD_LIBRARY_PATH` on Nix. On small-VRAM hosts,
+pass `--quantization bnb_4bit` to both `ablate` and `finetune`; the final merged export is
+reconstructed in full precision on CPU, so it remains usable by GGUF converters.
 
 ### Basic usage
 

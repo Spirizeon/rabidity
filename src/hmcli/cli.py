@@ -158,6 +158,12 @@ def _add_train_args(parser: argparse.ArgumentParser, *, for_run: bool = False) -
     parser.add_argument("--device-map", help="accelerate device map, e.g. auto")
     if not for_run:
         parser.add_argument(
+            "--quantization",
+            choices=("none", "bnb_4bit", "bnb_8bit"),
+            default="none",
+            help="load the base model in bitsandbytes quantization for LoRA SFT",
+        )
+        parser.add_argument(
             "--device",
             choices=("cpu", "cuda", "mps", "auto"),
             help="training device; use cpu when the merged model does not fit VRAM",
@@ -198,6 +204,7 @@ def _training_options(args: argparse.Namespace, model: str, data: Path, output: 
         adapter=args.adapter,
         device_map=args.device_map,
         device=getattr(args, "device", None),
+        quantization=getattr(args, "quantization", None),
         epochs=args.epochs,
         learning_rate=args.learning_rate,
         batch_size=getattr(args, "train_batch_size", args.batch_size),

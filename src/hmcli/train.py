@@ -29,6 +29,7 @@ class TrainingOptions:
     adapter: str | None = None
     device_map: str | None = None
     device: str | None = None
+    quantization: str | None = None
     epochs: float = 3.0
     learning_rate: float = 2e-4
     batch_size: int = 2
@@ -63,6 +64,8 @@ class TrainingOptions:
             raise TrainingError("choose either bf16 or fp16, not both")
         if self.device and self.device not in {"cpu", "cuda", "mps", "auto"}:
             raise TrainingError("device must be cpu, cuda, mps, or auto")
+        if self.quantization not in {None, "none", "bnb_4bit", "bnb_8bit"}:
+            raise TrainingError("quantization must be none, bnb_4bit, or bnb_8bit")
 
 
 def _dependencies() -> tuple[Any, Any, Any, Any, Any]:
@@ -76,7 +79,13 @@ def _dependencies() -> tuple[Any, Any, Any, Any, Any]:
             "training dependencies are missing; install torch, transformers, peft and "
             "accelerate (see README.md)"
         ) from error
-    return torch, transformers, (LoraConfig, PeftModel, get_peft_model), Trainer, TrainingArguments
+    return (
+        torch,
+        transformers,
+        (LoraConfig, PeftModel, get_peft_model),
+        Trainer,
+        TrainingArguments,
+    )
 
 
 def _prompt_text(example: Example, tokenizer: Any, chat_template: bool) -> str:
@@ -204,7 +213,9 @@ def build_training_arguments(
         "max_grad_norm": options.max_grad_norm,
         "weight_decay": 0.0,
         "logging_steps": options.logging_steps,
-        "save_strategy": "epoch",
+        # Checkpointing clones tied embeddings on GPU and can OOM small cards;
+        # the final adapter is saved explicitly after training.
+        "save_strategy": "no",
         "save_total_limit": 2,
         "bf16": options.bf16,
         "fp16": options.fp16,
@@ -300,12 +311,42 @@ def train(options: TrainingOptions, *, dry_run: bool = False) -> dict[str, Any]:
         else:
             tokenizer.add_special_tokens({"pad_token": "<|pad|>"})
 
-    load_kwargs: dict[str, Any] = {"torch_dtype": "auto"}
-    if options.device_map:
-        load_kwargs["device_map"] = options.device_map
+    quantization = options.quantization or "none"
+    quantized = quantization != "none"
+    load_kwargs: dict[str, Any] = {}
+    if quantized:
+        compute_dtype = (
+            torch.bfloat16
+            if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            else torch.float16
+        )
+        if quantization == "bnb_4bit":
+            load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=compute_dtype,
+                bnb_4bit_use_double_quant=True,
+            )
+        else:
+            load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(load_in_8bit=True)
+        load_kwargs["device_map"] = options.device_map or "auto"
+    else:
+        load_kwargs["torch_dtype"] = "auto"
+        if options.device_map:
+            load_kwargs["device_map"] = options.device_map
+
     model = transformers.AutoModelForCausalLM.from_pretrained(options.model, **load_kwargs)
-    if tokenizer.pad_token_id is not None and len(tokenizer) != model.get_input_embeddings().num_embeddings:
+    if len(tokenizer) > model.get_input_embeddings().num_embeddings:
         model.resize_token_embeddings(len(tokenizer))
+    if quantized:
+        # Avoid prepare_model_for_kbit_training here: it casts the tied embedding
+        # to fp32 (~890 MB), which does not fit alongside a 4-bit 1.5B model.
+        if options.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+        if hasattr(model, "config"):
+            model.config.use_cache = False
 
     if options.adapter:
         model = PeftModel.from_pretrained(model, options.adapter, is_trainable=True)
@@ -356,9 +397,20 @@ def train(options: TrainingOptions, *, dry_run: bool = False) -> dict[str, Any]:
     merged_path: str | None = None
     if options.save_merged:
         merged_dir = options.output / "merged"
-        base = model.merge_and_unload() if isinstance(model, PeftModel) else model
+        if quantized:
+            # Merging in-place would keep 4-bit Linear4bit layers. Reload the base
+            # on CPU in full precision and merge the adapter there instead.
+            del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            base = transformers.AutoModelForCausalLM.from_pretrained(
+                options.model, torch_dtype="auto", device_map="cpu"
+            )
+            merged = PeftModel.from_pretrained(base, options.output).merge_and_unload()
+        else:
+            merged = model.merge_and_unload() if isinstance(model, PeftModel) else model
         merged_dir.mkdir(parents=True, exist_ok=True)
-        base.save_pretrained(merged_dir, max_shard_size="5GB")
+        merged.save_pretrained(merged_dir, max_shard_size="5GB")
         tokenizer.save_pretrained(merged_dir)
         merged_path = str(merged_dir)
 

@@ -127,7 +127,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(report["lora"]["r"], 16)
             self.assertGreater(report["sample_token_counts"]["supervised"], 0)
 
-    def test_finetune_accepts_cpu_device(self):
+    def test_finetune_accepts_quantized_device(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prepared = run_cli(
@@ -141,7 +141,9 @@ class CliTests(unittest.TestCase):
                 "--data",
                 root / "train.jsonl",
                 "--device",
-                "cpu",
+                "cuda",
+                "--quantization",
+                "bnb_4bit",
                 "--dry-run",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
