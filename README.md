@@ -11,11 +11,7 @@ Headless pipeline: **abliterate refusals**, then **fine-tune** for payload gener
 </div>
 
 ---
-
-> [!IMPORTANT]
-> rabidity is a **dual-use research tool** for authorized red-team, detection-engineering,
-> and model-safety experiments. Use it only on systems you own or are explicitly authorized
-> to test. Generated payloads are **unverified**; never deploy against third-party systems.
+<img width="1907" height="1034" alt="image" src="https://github.com/user-attachments/assets/ec492f63-4f1b-46cd-95e7-58e420ffba9f" />
 
 ## Quickstart
 
