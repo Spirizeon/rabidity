@@ -31,6 +31,9 @@ EPOCHS="${EPOCHS:-1}"
 # 4-bit ablation keeps it at ~1.1 GB VRAM and still exports a full-precision merge.
 QUANTIZATION="${QUANTIZATION:-bnb_4bit}"
 DEVICE_MAP="${DEVICE_MAP:-}"
+# The merged 1.5B model plus optimizer exceeds 4 GB VRAM; train LoRA on CPU.
+# Ablation still uses the GPU with 4-bit quantization above.
+DEVICE="${DEVICE:-cpu}"
 
 export PYTHONUNBUFFERED=1
 # Avoid the HF Xet CDN, which fails on large safetensors reconstruction.
@@ -119,6 +122,7 @@ FINETUNE_ARGS=(
   --data "$WORKDIR/train.jsonl"
   --eval-data "$WORKDIR/eval.jsonl"
   --output "$WORKDIR/adapter"
+  --device "$DEVICE"
   --epochs "$EPOCHS"
   --batch-size "$TRAIN_BATCH_SIZE"
   --grad-accum "$GRAD_ACCUM"

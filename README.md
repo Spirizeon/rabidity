@@ -13,7 +13,7 @@ Headless, reproducible, and driven by public red-team corpora.
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 31 passing](https://img.shields.io/badge/tests-31%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 32 passing](https://img.shields.io/badge/tests-32%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
 
 </div>
@@ -118,7 +118,9 @@ The detector probes CUDA, ROCm, Intel XPU, Apple MPS, and MLX, and also reports 
 installed PyTorch build. `ablate`, `finetune`, and `run` print a short warning to stderr if
 no usable accelerator is found. With the CUDA setup above it reports `primary: cuda` and
 `torch: 2.15.0+cu132 (cu13.2)`. If PyTorch was built with CUDA but cannot see the driver,
-it suggests adding `/run/opengl-driver/lib` to `LD_LIBRARY_PATH` on Nix.
+it suggests adding `/run/opengl-driver/lib` to `LD_LIBRARY_PATH` on Nix. For LoRA SFT, pass
+`--device cpu` when the merged model plus optimizer does not fit VRAM; `ablate --quantization
+bnb_4bit` still uses the GPU.
 
 ### Basic usage
 

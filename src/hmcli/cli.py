@@ -156,6 +156,12 @@ def _add_train_args(parser: argparse.ArgumentParser, *, for_run: bool = False) -
     parser.add_argument("--output", type=Path, help="adapter output directory")
     parser.add_argument("--adapter", help="existing LoRA adapter to continue training")
     parser.add_argument("--device-map", help="accelerate device map, e.g. auto")
+    if not for_run:
+        parser.add_argument(
+            "--device",
+            choices=("cpu", "cuda", "mps", "auto"),
+            help="training device; use cpu when the merged model does not fit VRAM",
+        )
     parser.add_argument("--epochs", type=float, default=3.0)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     if for_run:
@@ -191,6 +197,7 @@ def _training_options(args: argparse.Namespace, model: str, data: Path, output: 
         eval_file=args.eval_data,
         adapter=args.adapter,
         device_map=args.device_map,
+        device=getattr(args, "device", None),
         epochs=args.epochs,
         learning_rate=args.learning_rate,
         batch_size=getattr(args, "train_batch_size", args.batch_size),

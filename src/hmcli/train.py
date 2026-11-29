@@ -28,6 +28,7 @@ class TrainingOptions:
     eval_file: Path | None = None
     adapter: str | None = None
     device_map: str | None = None
+    device: str | None = None
     epochs: float = 3.0
     learning_rate: float = 2e-4
     batch_size: int = 2
@@ -60,6 +61,8 @@ class TrainingOptions:
             raise TrainingError("lora_r and lora_alpha must be >= 1")
         if self.bf16 and self.fp16:
             raise TrainingError("choose either bf16 or fp16, not both")
+        if self.device and self.device not in {"cpu", "cuda", "mps", "auto"}:
+            raise TrainingError("device must be cpu, cuda, mps, or auto")
 
 
 def _dependencies() -> tuple[Any, Any, Any, Any, Any]:
@@ -213,6 +216,16 @@ def build_training_arguments(
     }
 
     parameters = inspect.signature(transformers.TrainingArguments.__init__).parameters
+    if options.device == "cpu":
+        if "use_cpu" in parameters:
+            kwargs["use_cpu"] = True
+        elif "no_cuda" in parameters:
+            kwargs["no_cuda"] = True
+    elif options.device and options.device != "auto":
+        if "device" in parameters:
+            kwargs["device"] = options.device
+        elif options.device == "cuda" and "no_cuda" in parameters:
+            kwargs["no_cuda"] = False
     if "warmup_ratio" in parameters:
         kwargs["warmup_ratio"] = options.warmup_ratio
     elif "warmup_steps" in parameters:

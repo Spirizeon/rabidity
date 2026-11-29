@@ -127,6 +127,26 @@ class CliTests(unittest.TestCase):
             self.assertEqual(report["lora"]["r"], 16)
             self.assertGreater(report["sample_token_counts"]["supervised"], 0)
 
+    def test_finetune_accepts_cpu_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = run_cli(
+                "prepare", "--csv", SAMPLE, "--out", root / "train.jsonl"
+            )
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            result = run_cli(
+                "finetune",
+                "--model",
+                "org/model",
+                "--data",
+                root / "train.jsonl",
+                "--device",
+                "cpu",
+                "--dry-run",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["dry_run"])
+
     def test_run_dry_run_skip_ablate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
