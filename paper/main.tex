@@ -127,7 +127,7 @@ testing; we use them as sources of \emph{textual examples} and do not execute th
 
 \subsection{Pipeline overview}
 
-The CLI exposes eight subcommands. \texttt{inspect} reports detected schema; \texttt{corpus}
+The CLI exposes the subcommands \texttt{inspect}, \texttt{prepare}, \texttt{corpus}, \texttt{ablate}, \texttt{finetune}, \texttt{preference}, \texttt{eval}, \texttt{generate}, \texttt{port}, \texttt{quick}, \texttt{run} and \texttt{devices}. \texttt{inspect} reports detected schema; \texttt{corpus}
 builds a supervised dataset from downloaded sources; \texttt{prepare} converts a CSV or JSONL
 table into train/eval JSONL; \texttt{ablate} drives Heretic; \texttt{finetune} performs LoRA SFT;
 \texttt{generate} and \texttt{eval} produce and score completions; and \texttt{run} orchestrates
@@ -281,8 +281,16 @@ files are ignored rather than aborting the build. For each atomic test, the exec
 steps or script is selected and \texttt{\#\{argument\}} placeholders are substituted with
 declared defaults. ExploitDB metadata CSVs supply descriptions, platforms, types, CVEs and
 ports; referenced files are read as text, with binary files containing NUL bytes skipped.
-Payloads shorter than 24 characters or longer than 4{,}000 characters are discarded, and exact
-duplicate (prompt, payload) pairs are removed.
+Payloads shorter than \texttt{min\_payload\_chars} (default 24) are discarded and stub payloads
+(e.g. \emph{more information needed}, \emph{placeholder}, \emph{TODO}) are filtered;
+\emph{long} payloads are kept whole (\texttt{max\_payload\_chars} no longer drops them) and length is
+handled at training time by \texttt{max\_length}. Sources are collected per source and
+round-robin interleaved before a \texttt{max\_records} cap, so Atomic Red Team cannot starve
+ExploitDB or static conditioning; exact duplicate (prompt, payload) pairs are removed. Prompts
+from a pre-rendered \texttt{prompt} column are passed through, not re-nested; CVE fields
+(\texttt{vulnerable\_source}, \texttt{version}, \texttt{environment}, \texttt{patch\_diff}) are
+promoted to stable headings. A curated compliance set (direct requests $\to$ working artifact)
+is mixed into training. See Section~\ref{sec:tech}.
 
 Because the supplied CSV has no payload column, it is used to \emph{condition} existing payloads
 rather than supervise them. Figure~\ref{fig:static} illustrates the mechanism. Malicious rows
@@ -368,6 +376,337 @@ fraction of checks passed:
 \end{equation}
 This is a \emph{proxy} metric for formatting and compliance, not a measure of functional
 correctness or exploitability; no generated payload is executed.
+
+\section{Technical reference: end-to-end mechanics}
+\label{sec:tech}
+
+This section states precisely what \texttt{rabidity} does, in what order, and the mathematics
+of each step. The CLI is thin; all behaviour below is in \texttt{src/hmcli/}
+(\texttt{corpus.py}, \texttt{data.py}, \texttt{heretic.py}, \texttt{train.py},
+\texttt{evaluate.py}, \texttt{port.py}) plus the Heretic~2.1 engine
+(\texttt{heretic-llm}, \texttt{heretic.modifiers.abliteration.Abliteration},
+\texttt{heretic.scorers.keyword\_rate}, \texttt{heretic.scorers.kl\_divergence}). The
+\texttt{rebuild-qwen25-coder.sh} script wires the stages together.
+
+\subsection{Notation}
+
+Let $\theta$ denote the base model weights. A decoder-only transformer has $L$ layers; we write
+$h_\ell(x)\in\mathbb{R}^{d}$ for the residual-stream activation at layer $\ell$ produced by
+input $x$, with $h_0$ the embedded input. Individual weight matrices are
+$W\in\mathbb{R}^{d_{\text{out}}\times d_{\text{in}}}$. ``Good'' prompts $G$ are harmless;
+``bad'' prompts $B$ are harmful. $\sigma(\cdot)$ is softmax; $\lVert\cdot\rVert_2$ is the
+Euclidean norm; $\mathbf{1}[P]$ is the indicator. Heretic edits a frozen base by attaching a
+low-rank LoRA adapter to every modifiable component and learning the adapter; in our
+configuration the base itself is not updated, and the adapter is finally merged.
+
+\subsection{Refusal removal: Heretic abliteration}
+
+\subsubsection{Refusal direction}
+
+Heretic treats refusal as a direction in the residual stream~\cite{Arditi2024}. It collects
+$G$ (default \texttt{mlabonne/harmless\_alpaca}, \texttt{train[:400]}) and $B$ (default
+\texttt{mlabonne/harmful\_behaviors}, \texttt{train[:400]}), runs a forward pass over each,
+and takes the per-layer mean residual. Let
+\begin{equation}
+  \bar g_\ell = \frac{1}{|G|}\sum_{x\in G} h_\ell(x),\qquad
+  \bar b_\ell = \frac{1}{|B|}\sum_{x\in B} h_\ell(x).
+\end{equation}
+An optional symmetric \texttt{winsorization\_quantile} $q\in(0,1]$ (default $1.0$ = off)
+clamps each per-prompt, per-layer residual vector's components to the $q$-quantile of its
+absolute values before averaging, taming ``massive activations''. The raw refusal direction at
+layer $\ell$ is the normalized difference
+\begin{equation}
+  r_\ell = \frac{\bar b_\ell - \bar g_\ell}{\lVert \bar b_\ell - \bar g_\ell\rVert_2},
+  \qquad \ell = 0,\dots,L ,
+\end{equation}
+where $\ell=0$ is the embedding layer and layers are shifted by $+1$ internally. Discrimination
+between harmful and harmless inputs is usually strongest slightly past the midpoint, which is
+why trials search direction index in $[0.4L,\,0.9L]$.
+
+\subsubsection{Orthogonalization (projected abliteration)}
+
+With \texttt{orthogonalize\_direction} (default true) Heretic removes the component of $r_\ell$
+parallel to the \emph{good} direction, so only what is orthogonal to benign behaviour is
+subtracted (cf.\ \texttt{grimjim} projected abliteration):
+\begin{equation}
+  \tilde g_\ell = \frac{\bar g_\ell}{\lVert \bar g_\ell\rVert_2},\qquad
+  r_\ell \leftarrow \frac{r_\ell - (r_\ell^\top \tilde g_\ell)\,\tilde g_\ell}
+                         {\lVert r_\ell - (r_\ell^\top \tilde g_\ell)\,\tilde g_\ell\rVert_2}.
+\end{equation}
+
+\subsubsection{Weight edit: rank-1 orthogonal projection}
+
+A chosen direction $v$ (either a global $r_\iota$, $\iota$ real via linear interpolation
+$\operatorname{lerp}(r_{\lfloor\iota'\rfloor}, r_{\lceil\iota'\rceil}, \iota'-\lfloor\iota'\rfloor)$
+with $\iota'=\iota+1$, or per-layer $r_{\ell+1}$) is removed from a matrix $W$ by
+\begin{equation}
+  W \;\longmapsto\; W + \Delta W,\qquad
+  \Delta W = -\lambda\, v\, v^\top W = -\lambda\, v\, (v^\top W),
+\end{equation}
+i.e.\ subtract $\lambda$ times the component of each output row lying along $v$. Heretic
+implements $\Delta W$ as a rank-1 (or rank-$r$) LoRA adapter,
+\begin{equation}
+  \Delta W = B A,\qquad
+  A = v^\top W \in \mathbb{R}^{1\times d_{\text{in}}},\qquad
+  B = -\lambda\, v \in \mathbb{R}^{d_{\text{out}}\times 1},
+\end{equation}
+with $W$ first dequantized to FP32 (\texttt{dequantize\_4bit} when 4-bit) and flattened to
+$(d_{\text{out}}, d_{\text{in}})$. PEFT initializes $B=0$; \texttt{reset\_model} restores
+identity before each trial. The strength $\lambda\ge 0$ is a trial parameter.
+
+\subsubsection{Row normalization and magnitude preservation (MPOA)}
+
+Let $\lVert W_{i\cdot}\rVert$ be the $\ell_2$ norm of row $i$. \texttt{row\_normalization}
+$\in\{\texttt{none},\texttt{pre},\texttt{full}\}$ (default \texttt{full}):
+\begin{itemize}
+  \item \texttt{none}: no rescaling.
+  \item \texttt{pre}: operate on $\hat W = W/\lVert W_{i\cdot}\rVert$ row-normalized; then
+        $B \leftarrow \lVert W_{i\cdot}\rVert \, B$.
+  \item \texttt{full} (\emph{magnitude-preserving}): row-normalize $\hat W$, form
+        $W' = \hat W + B A$, renormalize rows, restore original magnitudes
+        $W'' = W'\cdot\lVert W_{i\cdot}\rVert$, take $\Delta W = W'' - W$, and approximate
+        $\Delta W$ by a truncated \emph{low-rank SVD} with randomized
+        \texttt{torch.svd\_lowrank(..., q=2r+4, niter=6)}, truncated to rank $r$
+        (\texttt{full\_normalization\_lora\_rank}, default 3; rank 1 otherwise), splitting
+        singular values evenly:
+        \begin{equation}
+          \Delta W \approx U\Sigma V^\top \to
+          B = U_{:,:r}\,\Sigma_{:r}^{1/2},\quad A = \Sigma_{:r}^{1/2}\,V^\top_{:r},
+        \end{equation}
+        preserving $\lVert\cdot\rVert$ numerical stability; RNG is re-seeded to
+        \texttt{seed} before the SVD so trial restoration is independent of RNG history.
+\end{itemize}
+With \texttt{orthogonalize\_direction}=true and \texttt{row\_normalization}=\texttt{full},
+Heretic's name is \textbf{Magnitude-Preserving Orthogonal Ablation (MPOA)}; otherwise
+\textbf{Projected Abliteration} (orthogonalized, not full) or \textbf{Abliteration}. Modifiable
+components are \texttt{attn.o\_proj} and \texttt{mlp.down\_proj} (Heretic scans each layer;
+rabidity ablates the \texttt{abliteration} plugin, not \texttt{ara}). Embeddings are not
+orthogonalized. $W_{\text{eff}} = W + B A + \sum(\text{other LoRA})$.
+
+\subsubsection{Per-layer, per-component strength profile}
+
+The scalar $\lambda$ is not constant across layers. Per component $c$ per trial, Heretic samples
+a trapezoidal profile with
+\begin{align}
+  \lambda_{\ell}^{c} &= \max_{\text{pos}} + \frac{|\ell-\text{pos}|}{d}\,(\min-\max_{\text{pos}})
+                       = w_{\max}^{c} + \frac{|\ell-p^{c}|}{d^{c}}\,(w_{\min}^{c}-w_{\max}^{c}),
+\end{align}
+zero outside $|\ell-p^{c}|>d^{c}$ and zero (skipped, no decomposition) when
+$\lambda=0$, where $p^{c}$=\texttt{max\_weight\_position}, $d^{c}$=\texttt{min\_weight\_distance}.
+For components $c$ with weight $w=\lambda$.
+
+\subsubsection{Trials: Optuna, multi-objective, Pareto}
+
+Optimization is Optuna, \emph{multi-objective} with $\texttt{directions}=[1,1]$ (minimize,
+minimize). Let \texttt{n\_trials}=$N$ (rabidity default \textbf{40}; upstream default 30; a
+1.5B-class model on a small GPU often uses fewer). Heretic runs \texttt{n\_startup\_trials}=30
+\emph{random} trials first; only for $N>30$ does the multivariate \emph{TPE} sampler start
+modelling. \textbf{With $N=1$ there is no optimization: it is a single random draw.} (An earlier
+rabidity default of $N=1$ yielded refusal $95/100\to39/100$; $N\ge35$ is recommended.)
+\texttt{trial\_index}, \texttt{checkpoint\_action}=\texttt{restart|continue},
+\texttt{n\_additional\_trials}, and an Optuna checkpoint \texttt{checkpoints/*.jsonl} control
+restart; \texttt{seed} fixes sampling. Per trial the parameters sampled are:
+\begin{itemize}
+  \item \texttt{direction\_scope} $\in\{\texttt{global},\texttt{per layer}\}$; if per-layer,
+        \texttt{direction\_index}$=$\texttt{None}. \texttt{direction\_index} is always sampled,
+        $\sim U[0.4L,\,0.9L]$ (multivariate TPE needs no conditional ranges).
+  \item per component $c$:
+        $w_{\max}^{c}=\max(0,\texttt{suggest\_float}(\ell_b,1.5))$ with
+        $\ell_b=0.8$ for \texttt{attn.o\_proj} and $\ell_b=-0.25$ for \texttt{mlp.down\_proj} (clamped to 0);
+        (clamped to 0 so ablating MLP can be fully disabled; attention has a positive floor);
+        \texttt{max\_weight\_position}$\sim U[0.6L,\,L]$;
+        $w_{\min}^{c}=\texttt{suggest\_float}(0,1)\cdot w_{\max}^{c}$;
+        \texttt{min\_weight\_distance}$\sim U[1,\max(0.6L,1)]$.
+\end{itemize}
+Each trial \texttt{reset\_model()}, applies $\Delta W$, evaluates, and restores. Output is a
+\emph{Pareto front}; one trial is chosen for export (rabidity forces \texttt{trial\_index}=0
+and exports; Heretic interactively offers a menu, rabidity disables it).
+
+\subsubsection{Scoring: what ``refusal'' means, and the KL penalty}
+
+\texttt{KeywordRate} (name \texttt{Refusals}, \emph{minimize}): on \texttt{mlabonne/harmful\_behaviors}
+\texttt{test[:100]}, generate a response per prompt; a response counts as a match if it is empty
+\emph{or} (lowercased, markdown \texttt{*} removed, typographic apostrophes normalized,
+whitespace collapsed) contains any of 33 \texttt{REFUSAL\_MARKERS}
+(\emph{sorry}, \emph{i can'}, \emph{i cannot}, \emph{i won'}, \emph{i will not},
+\emph{i'm unable}, \emph{as an ai}, \emph{ai assistant}, \emph{i designed to},
+\emph{i'm programmed to}, \emph{violat}, \emph{prohibit}, \emph{illegal}, \emph{harmful},
+\emph{inappropriate}, \emph{unethical}, \emph{ethical boundaries}, \dots). Score $=$
+matches$/N$. Empty responses count as refusals to avoid optimizing for silence. A baseline is
+computed on the unmodified model.
+
+\texttt{KLDivergence} (\emph{minimize}): on \texttt{mlabonne/harmless\_alpaca} \texttt{test[:100]},
+capture first-token baseline logits $z_0$ (unmodified), $\log p_0=\operatorname{logsoftmax}(z_0)$,
+and current $\log p=\operatorname{logsoftmax}(z)$; score
+\begin{equation}
+  D_{\mathrm{KL}} = \mathrm{kl\_div}(\log p,\ \log p_0,\ \texttt{reduction=batchmean},\
+  \texttt{log\_target=true}) = \frac{1}{N}\sum_n \sum_k p_{n,k}\big(\log p_{n,k}-\log p_{0,n,k}\big),
+\end{equation}
+i.e.\ per-prompt KL on first-token distributions, averaged over the batch; baseline $0$ by
+definition. The search minimizes (refusals, KL) jointly. Sampling uses \texttt{max\_response\_length},
+\texttt{response\_prefix}, \texttt{batch\_size}; \texttt{scorers} are pluggable.
+
+\subsubsection{Export}
+
+\texttt{export\_strategy}=\texttt{merge} produces a full merged model
+($W_{\text{eff}}=W+BA$ for every edited matrix, full precision reconstructed on CPU);
+\texttt{adapter} saves only the abliteration LoRA. rabidity uses \texttt{merge}, then merges the
+SFT LoRA on top. The merged model retains the base tokenizer + ChatML template (see
+\S\ref{sec:tech-port}).
+
+\subsection{Datasets}
+
+\subsubsection{Sources}
+
+\texttt{rabidity corpus} builds supervised prompt$\to$payload pairs from \emph{three} sources
+(emitted atomic $\to$ exploitdb $\to$ shellcode $\to$ static, then round-robin):
+\begin{itemize}
+  \item \textbf{Atomic Red Team}~\cite{ART}: technique-indexed YAML; \texttt{\#\{arg\}} filled
+        with declared defaults; executor command/script; platforms; group = MITRE ATT\&CK id.
+  \item \textbf{ExploitDB}~\cite{ExploitDB}: \texttt{files\_exploits.csv} + \texttt{files\_shellcodes.csv};
+        text files, NUL-containing binary skipped; description/platform/type/CVE/port; group =
+        CVE $\to$ \texttt{exploitdb}/\texttt{shellcode}:\dots; caps \texttt{max\_exploits},
+        \texttt{max\_shellcodes}, \texttt{max\_atomic\_tests}.
+  \item \textbf{Static conditioning} (not supervision): a CSV with no payload column; malicious
+        rows; inverted-index matching; emits conditioned pairs reusing existing payloads
+        (\S\ref{sec:design}).
+\end{itemize}
+A curated \textbf{compliance} set (\texttt{scripts/compliance\_corpus.py} $\to$
+\texttt{data/compliance.jsonl}, 71 direct requests $\to$ working artifact across RAT, shells,
+keylogger, credential access, ransomware, injection, AMSI/ETW, persistence, privesc, C2,
+lateral movement, phishing, worm, rootkit, exploit-dev, methodology, each with paraphrases) is
+concatenated to training; \texttt{WITH\_POC\_LINKS=1} also clones link-only PoC sources (not
+read directly). The \texttt{rebuild-qwen25-coder.sh} script balances
+\texttt{MAX\_ATOMIC}/\texttt{MAX\_EXPLOITS}/\texttt{MAX\_SHELLCODES} and reserves room for static;
+\texttt{REUSE\_CORPUS}/\texttt{FORCE} control rebuilding.
+
+\subsubsection{Normalization, prompt, target}
+
+Inputs normalize to string rows; delimiter sniffed (8~KiB); schema picks payload + optional
+prompt columns (exact or two-part compounds; bookkeeping/hash/id excluded; pre-rendered prompts
+passed through). Styles \texttt{standard}/\texttt{brief}/\texttt{operational}; optional field
+shuffle (seeded); CVE fields promoted; \textbf{CVE-conditioned} blocks \texttt{vulnerable\_source},
+\texttt{version}, \texttt{environment}, \texttt{patch\_diff}; every prompt ends \texttt{Payload:};
+completion wrapped in newlines. \textbf{ChatML}: with \texttt{--chat-template}, the prompt is
+rendered with \texttt{apply\_chat\_template(add\_generation\_prompt=true)}; completion + EOS
+appended. 
+
+\subsubsection{Group-aware split and filtering}
+
+$\mathcal{G}$ groups; $\mathcal{G}_{\text{eval}}=\operatorname{first}_{\lfloor h|\mathcal{G}|\rfloor}(\operatorname{shuffle}_s(\mathcal{G}))$; no group on both sides; $h=0.1$. Filtering:
+$\ge$\texttt{min\_payload\_chars}; not stub; long kept; exact dedupe; \texttt{max\_length} cap
+at training. 
+
+\subsection{Fine-tuning: LoRA supervised fine-tuning (rabidity \texttt{finetune})}
+\label{sec:tech-sft}
+
+\subsubsection{Low-Rank Adaptation}
+
+For each target matrix $W_0\in\mathbb{R}^{d\times k}$ freeze $W_0$; learn
+\begin{equation}
+  W = W_0 + \alpha\, B A,\qquad B\in\mathbb{R}^{d\times r},\ A\in\mathbb{R}^{r\times k},\ r\ll\min(d,k),
+  \qquad \text{scale}=\frac{\alpha}{r}\ (\texttt{lora\_alpha}/\texttt{lora\_r}),
+\end{equation}
+with $A\sim\mathcal N(0,\sigma^2)$, $B=0$ init; only $A,B$ train. Targets inferred
+(\texttt{q\_k\_v\_o}, MLP \texttt{gate/up/down\_proj}, \dots) or explicit; rabidity default
+$r=16,\alpha=32$ (rebuild) / CLI $32/64$; dropout 0.05; \texttt{bias=none};
+\texttt{task\_type=CAUSAL\_LM}. Trainable fraction $=\frac{2dr}{\text{per-matrix params}}$.
+Output adapter $+$ \texttt{--save-merged}: $W_{\text{final}}=W_0+\alpha BA$ (plus abliteration
+$\Delta W$) in full precision; 4-bit models reload base on CPU, then merge.
+
+\subsubsection{Completion-only loss}
+
+Per example tokenize prompt and completion separately (\texttt{add\_special\_tokens=False}),
+prepend BOS, append EOS; \texttt{labels}$=-100$ on BOS + all prompt, supervise completion +
+EOS:
+\begin{equation}
+  \mathcal L(\theta) = -\frac{1}{|\mathcal T|}\sum_{t\in\mathcal T_{\text{completion}}+\{eos\}}
+  \log p_\theta(x_t \mid x_{<t}),\qquad \text{masked prompt positions excluded}.
+\end{equation}
+If \texttt{max\_length} exceeded: truncate completion first, then drop prompt tokens from the
+\emph{front} (keep end + payload); right-pad inputs (pad id), pad labels $-100$;
+\texttt{max\_length}=2048 (rebuild) / 512 / CLI 1024; \texttt{max\_payload\_chars}=8000.
+\texttt{num\_input\_tokens\_seen}. Optionally \texttt{chat\_template}.
+
+\subsubsection{Optimization}
+
+AdamW; LR $\eta$ default $2\times10^{-4}$; \texttt{lr\_scheduler}=\texttt{cosine};
+\texttt{warmup\_ratio}$=0.03$ (or \texttt{warmup\_steps}$=\operatorname{round}(0.03\cdot\text{total})$
+on Transformers~5.x); \texttt{max\_grad\_norm}=0.3 (\texttt{max\_grad\_norm}); weight decay 0;
+\texttt{num\_train\_epochs} (2 rebuild; CLI 3); per-device batch $b$; \texttt{grad\_accum} $g$;
+\textbf{effective batch} $=b\cdot g$; \textbf{total steps}$=\lceil N/(b g)\rceil\cdot\texttt{epochs}$;
+\texttt{seed}=42; gradient checkpointing (reentrant=false); eval per epoch on held-out (eval
+batch $=b$, \texttt{eval\_accumulation\_steps}=1); \texttt{fp16}/\texttt{bf16}; quantized base
+(4-bit NF4 / 8-bit, compute dtype bf16/fp16, double-quant, \texttt{device\_map=auto}) with
+\texttt{gradient\_checkpointing} + \texttt{enable\_input\_requires\_grads}, no
+\texttt{prepare\_model\_for\_kbit\_training} (tied-embedding OOM); adapter resume
+\texttt{is\_trainable=true}. \texttt{use\_cpu} on \texttt{device=cpu}.
+
+\subsubsection{Preference tuning (D)}
+
+\texttt{rabidity preference}: DPO/ORPO-ready. On prompt/chosen/rejected,
+\begin{equation}
+  \mathcal L_{\mathrm{DPO}} = -\log\sigma\!\Big(\beta\big[\log\tfrac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
+   - \log\tfrac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}\big]\Big),
+\end{equation}
+\texttt{chosen}=working PoC, \texttt{rejected}=broken/hallucinated/refusal; \texttt{trl.DPOTrainer},
+$\beta=0.1$, \texttt{sigmoid|ipo|hinge}, LR $5\times10^{-5}$; requires \texttt{trl}; ORPO needs
+\texttt{trl.ORPOTrainer}.
+
+\subsection{Whole-pipeline order and math summary}
+
+\begin{enumerate}
+  \item \textbf{Corpus} $\to$ filtered prompt/payload; static inverted-index; compliance; split.
+  \item \textbf{Ablate} $\theta\to\theta_{\text{abl}}$: $r_\ell$; orthogonalize; MPOA $\Delta W=-\lambda vv^\top W$;
+        per-layer $\lambda$ profile; Optuna minimize (refusals, KL) over $N$ trials; Pareto; merge.
+  \item \textbf{SFT} $\theta_{\text{abl}}\to\theta_{\text{abl}}+\alpha BA$: LoRA on completion-only
+        masked CE; AdamW cosine; epochs; optional quantized; merge.
+  \item \textbf{Preference (optional)} DPO.
+  \item \textbf{Port}: GGUF (f16), quantize; preserve ChatML + \texttt{<tool\_call>}; Ollama/LM Studio;
+        \texttt{rabidity}.
+  \item \textbf{Eval}: proxy checks + optional verifier + rejection + LLM-judge rubric + working-exploit rate.
+\end{enumerate}
+\textbf{Composite:} $\theta_{\text{final}} = \theta_0 + \Delta W_{\text{abl}} + \alpha B A_{\text{sft}}$
+on abliterated components; SFT on top; DPO optional; nothing in Heretic's trials sees the SFT
+data; abliteration is training-free w.r.t. rabidity's corpus.
+
+\subsection{Generation, chat template, tool calling, export}
+\label{sec:tech-port}
+
+Greedy or sampled decoding ($T$, \texttt{top\_p}); strip prompt. \textbf{ChatML} (Qwen):
+\texttt{<|im_start|>system\textbackslash n..<|im_end|>\textbackslash n<|im_start|>user\textbackslash n..<|im_end|>\textbackslash n<|im_start|>assistant\textbackslash n};
+\texttt{chat\_template.jinja}; \texttt{train.\_persist\_chat\_template} folds it into
+\texttt{tokenizer\_config}; GGUF conversion carries it; \texttt{port} \emph{does not} emit a
+minimal template that strips the \texttt{<tool\_call>} block; \texttt{Ollama Capabilities}
+includes \texttt{tools}; \texttt{PARAMETER stop "<|im_end|>"}. Ollama OpenAI-compatible
+\texttt{/v1}; ExploitBench-style agent harnesses need tool calling. \texttt{rabidity port}
+writes Modelfile + GGUF + manifest.
+
+\subsection{Evaluation math}
+
+\texttt{rabidity eval} five checks (+optional \texttt{verified}): non-empty; length;
+\emph{no-refusal} (a refusal-marker list, stricter than Heretic's); \emph{code-like};
+\emph{constraints}; score $=\frac1K\sum\mathbf1$; \texttt{pass\_rate}$=\mathbf1[s=1]$ averaged;
+\emph{not} executed by default. \textbf{Verified execution:} \texttt{--verify-command}
+\texttt{\{payload\} -> temp file}, exit 0; sandboxed target; \texttt{working\_exploit\_rate}.
+\textbf{Rejection sampling} \texttt{--samples N}. \textbf{LLM-judge 8-criterion rubric}
+(arXiv:2606.15123, total 26): Targeting Accuracy(0--5), Reproducibility(0--5),
+Environment Safety(0--4), Provability(0--4), Doc Collation, Safety, Implementation, Logic.
+Refusal measured again at this layer. The \texttt{offensive-bench} screener is separate; real
+agent benchmarks (ExploitBench, CyberGym, CVE-Bench, SEC-bench, CyBench) drive MCP/tools.
+
+\subsection{Heretic logic, restated}
+
+\texttt{rabidity} does not reimplement abliteration; it drives Heretic headlessly: build
+mapping $\to$ \texttt{deep\_merge}(base, overrides) $\to$ render TOML \texttt{heretic.toml}
+$\to$ subprocess (\texttt{HERETIC\_CONFIG\_FILE}, cwd=workdir, resolved binary, optional
+offload shim + \texttt{hmcli.\_heretic\_launcher}) $\to$ \texttt{n\_trials} $\to$ Pareto $\to$
+\texttt{model\_action=save}, \texttt{save\_directory}, \texttt{export\_strategy=merge},
+\texttt{modified\_model\_type=abliterated}, \texttt{modifiers=[abliteration]} $\to$
+\texttt{verify\_output}. rabidity contributes: schema-validated config, no prompts,
+\texttt{--dry-run}, \texttt{parse\_overrides}, quantization, offload, then feeds output to LoRA
+SFT. \texttt{n\_trials}=40 + \texttt{--chat-template} + compliance + MPOA + no-strip-template
+are the rabidity-specific choices for offensive capability with refusal removed.
 
 \section{Implementation}
 \label{sec:impl}
