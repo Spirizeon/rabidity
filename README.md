@@ -82,9 +82,17 @@ This installs the `rabidity` command; `hmcli` remains as a compatibility alias, 
 Python module is still `python -m hmcli`.
 
 Heretic 2.x requires Python 3.10+ and PyTorch 2.6+. The package metadata accepts
-`heretic-llm>=2.1`, which is the latest published release at the time of writing. On a
-small-GPU or CPU-only box, install CPU PyTorch first so pip/uv does not pull multi-gigabyte
-CUDA wheels:
+`heretic-llm>=2.1`, which is the latest published release at the time of writing. For CUDA
+13.2 (NVIDIA driver 595+), install the matching wheel and expose the Nix driver library:
+
+```sh
+uv pip install --python .venv/bin/python --upgrade \
+  --index-url https://download.pytorch.org/whl/cu132 torch==2.15.0 torchvision==0.29.1
+export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH
+```
+
+On a CPU-only or small-GPU box where multi-gigabyte CUDA wheels are unwanted, install CPU
+PyTorch first instead:
 
 ```sh
 uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch torchvision
@@ -108,8 +116,9 @@ rabidity devices --require-accelerator   # exit 2 if only CPU is available
 
 The detector probes CUDA, ROCm, Intel XPU, Apple MPS, and MLX, and also reports the
 installed PyTorch build. `ablate`, `finetune`, and `run` print a short warning to stderr if
-no usable accelerator is found. On this host it reports NVIDIA driver CUDA 13.2 with a
-`2.15.0+cpu` wheel, so `cuda.usable` is false until a CUDA-enabled PyTorch is installed.
+no usable accelerator is found. With the CUDA setup above it reports `primary: cuda` and
+`torch: 2.15.0+cu132 (cu13.2)`. If PyTorch was built with CUDA but cannot see the driver,
+it suggests adding `/run/opengl-driver/lib` to `LD_LIBRARY_PATH` on Nix.
 
 ### Basic usage
 

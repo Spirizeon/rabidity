@@ -173,6 +173,16 @@ def detect_devices() -> dict[str, Any]:
             recommendations.append(
                 "Install a CUDA-enabled PyTorch wheel matching the driver (for CUDA 13.2: torch==2.15.0+cu132)."
             )
+        elif cuda_build:
+            if (
+                os.path.exists("/run/opengl-driver/lib/libcuda.so")
+                and "/run/opengl-driver/lib" not in (os.environ.get("LD_LIBRARY_PATH") or "").split(":")
+            ):
+                recommendations.append(
+                    "Add /run/opengl-driver/lib to LD_LIBRARY_PATH so PyTorch can load libcuda.so on Nix."
+                )
+            else:
+                recommendations.append("Check the NVIDIA driver runtime and CUDA_VISIBLE_DEVICES.")
     if rocm["driver_detected"] and not rocm_usable:
         warnings.append("ROCm driver tooling detected but PyTorch reports no ROCm/HIP device.")
         if torch_info["imported"] and not hip_build:

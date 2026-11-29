@@ -40,6 +40,7 @@ export PYTHONPATH="$PROJECT_DIR/.vendor${PYTHONPATH:+:$PYTHONPATH}"
 # On Nix hosts NumPy needs libstdc++/zlib from the store.
 NIX_LIBS=""
 for lib in \
+  /run/opengl-driver/lib \
   /nix/store/r48746qznwqxxl9qzd8f08ny8mg1dg2y-gcc-15.3.0-lib/lib \
   /nix/store/yq335q9gkpbpm9z7vzfcfngydldpj6q4-zlib-1.3.2/lib; do
   if [ -d "$lib" ]; then
