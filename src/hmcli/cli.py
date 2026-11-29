@@ -556,6 +556,37 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rabidity",
         description="weaponise HF models for offensive security",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "commands\n"
+            "  devices       detect CUDA/ROCm/XPU/MPS/MLX accelerators\n"
+            "  corpus        build prompt->payload JSONL from Atomic Red Team + ExploitDB + static CSV\n"
+            "  prepare       convert a CSV/JSONL table into train/eval JSONL (group-aware split)\n"
+            "  ablate        abliterate a model headlessly (default 40 Optuna trials; MPOA)\n"
+            "  finetune      LoRA SFT, completion-only loss, ChatML, merged export\n"
+            "  preference    DPO preference tuning on prompt/chosen/rejected (needs trl)\n"
+            "  eval          score payloads; optional verifier + rejection + LLM-judge rubric\n"
+            "  generate      one payload from a prompt\n"
+            "  port          merged model -> GGUF + ChatML Modelfile (Ollama/LM Studio; keeps <tool_call>)\n"
+            "  quick         one-command low-memory pipeline\n"
+            "  run           full pipeline\n"
+            "\n"
+            "examples\n"
+            "  rabidity quick Qwen/Qwen2.5-Coder-1.5B-Instruct\n"
+            "  bash rebuild-qwen25-coder.sh          # full rebuild (N_TRIALS=40, EPOCHS=2, MAX_LENGTH=2048)\n"
+            "  rabidity ablate --model M --output models/ablated --n-trials 40 --modifier abliteration \\\n"
+            "      --export-strategy merge --quantization bnb_4bit --dry-run\n"
+            "  rabidity finetune --model models/ablated --data train.jsonl --eval-data eval.jsonl \\\n"
+            "      --chat-template --save-merged --max-length 2048 --lora-r 16 --lora-alpha 32\n"
+            "  rabidity eval --prompts eval.jsonl --model models/ablated --adapter models/adapter \\\n"
+            "      --samples 4 --verify-command './check.sh {payload}' --out reports/eval.json\n"
+            "  rabidity port --model models/adapter/merged --name my-rabidity --out exports\n"
+            "\n"
+            "more\n"
+            "  `rabidity <command> --help` for per-command flags\n"
+            "  hmcli alias; python -m hmcli\n"
+            "  docs: paper/main.tex, docs/README-detailed.md\n"
+        ),
     )
     parser.add_argument("--version", action="version", version=f"rabidity {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
