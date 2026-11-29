@@ -32,6 +32,31 @@ from .train import TrainingError, TrainingOptions, train
 from .evaluate import EvaluationError, EvaluationOptions, evaluate, generate_completions, write_report
 from .port import PortError, PortOptions, build_port, derive_name
 from .data import Example
+from .devices import detect_devices, format_devices
+
+
+def _warn_if_no_accelerator() -> None:
+    """Emit a short stderr warning when the host has no usable accelerator."""
+    report = detect_devices()
+    if report["usable"]:
+        return
+    print(f"[rabidity] accelerator check: {report['primary']} only", file=sys.stderr)
+    for warning in report["warnings"][:3]:
+        print(f"[rabidity]   {warning}", file=sys.stderr)
+    for recommendation in report["recommendations"][:2]:
+        print(f"[rabidity]   fix: {recommendation}", file=sys.stderr)
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    report = detect_devices()
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_devices(report))
+    if args.require_accelerator and not report["usable"]:
+        print("hmcli: no usable accelerator detected", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _add_prepare_args(parser: argparse.ArgumentParser, default_out: Path | None = None) -> None:
@@ -260,6 +285,7 @@ def cmd_corpus(args: argparse.Namespace) -> int:
 
 
 def cmd_ablate(args: argparse.Namespace) -> int:
+    _warn_if_no_accelerator()
     options = AblationOptions(
         model=args.model,
         output=args.output,
@@ -287,6 +313,7 @@ def cmd_ablate(args: argparse.Namespace) -> int:
 
 
 def cmd_finetune(args: argparse.Namespace) -> int:
+    _warn_if_no_accelerator()
     options = _training_options(args, args.model, args.data, args.output or Path("adapter"))
     print(json.dumps(train(options, dry_run=args.dry_run), indent=2, default=str))
     return 0
@@ -418,6 +445,7 @@ def cmd_quick(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    _warn_if_no_accelerator()
     workdir = args.workdir
     workdir.mkdir(parents=True, exist_ok=True)
     train_file = workdir / "train.jsonl"
@@ -490,6 +518,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"hmcli {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    devices_parser = subparsers.add_parser(
+        "devices", help="detect CUDA, ROCm, XPU, MPS, and MLX accelerators"
+    )
+    devices_parser.add_argument("--json", action="store_true", help="force JSON output")
+    devices_parser.add_argument(
+        "--require-accelerator",
+        action="store_true",
+        help="exit 2 when no usable accelerator is found",
+    )
+    devices_parser.set_defaults(handler=cmd_devices)
 
     inspect = subparsers.add_parser("inspect", help="show CSV columns and detected schema")
     inspect.add_argument("--csv", type=Path, default=Path("ficheiro_final.csv"))

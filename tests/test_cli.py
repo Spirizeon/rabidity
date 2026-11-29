@@ -31,6 +31,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report["detected_schema"]["payload_column"], "payload")
         self.assertEqual(report["detected_schema"]["prompt_column"], "prompt")
 
+    def test_devices_reports_accelerator_backends(self):
+        result = run_cli("devices", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        for backend in ("cuda", "rocm", "xpu", "mps", "mlx"):
+            self.assertIn(backend, report)
+        self.assertIn(report["primary"], {"cuda", "rocm", "xpu", "mps", "mlx", "cpu"})
+
     def test_prepare_writes_train_and_eval(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

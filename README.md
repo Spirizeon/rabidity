@@ -13,7 +13,7 @@ Headless, reproducible, and driven by public red-team corpora.
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Tests: 30 passing](https://img.shields.io/badge/tests-30%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Tests: 31 passing](https://img.shields.io/badge/tests-31%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
 
 </div>
@@ -95,6 +95,21 @@ uv pip install --python .venv/bin/python heretic-llm
 `finetune`/`generate`/`eval --prompts` need `torch`, `transformers`, `peft`, and `accelerate`.
 Parsing Atomic Red Team YAML needs PyYAML; it is vendored in `.vendor`, so pass
 `PYTHONPATH=.vendor` when running from source without installing it globally.
+
+### Accelerator detection
+
+Check what the host can actually use before starting a long build:
+
+```sh
+rabidity devices          # compact summary
+rabidity devices --json   # full machine-readable report
+rabidity devices --require-accelerator   # exit 2 if only CPU is available
+```
+
+The detector probes CUDA, ROCm, Intel XPU, Apple MPS, and MLX, and also reports the
+installed PyTorch build. `ablate`, `finetune`, and `run` print a short warning to stderr if
+no usable accelerator is found. On this host it reports NVIDIA driver CUDA 13.2 with a
+`2.15.0+cpu` wheel, so `cuda.usable` is false until a CUDA-enabled PyTorch is installed.
 
 ### Basic usage
 
