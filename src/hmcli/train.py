@@ -125,6 +125,157 @@ def encode_example(
     return {"input_ids": input_ids, "labels": labels, "attention_mask": [1] * len(input_ids)}
 
 
+@dataclass
+class PreferenceOptions:
+    """Preference pairs (DPO/ORPO) on top of an ablated + SFT model."""
+
+    model: str
+    data: Path
+    output: Path
+    adapter: str | None = None
+    max_length: int = 1024
+    max_prompt_length: int = 512
+    epochs: float = 1.0
+    learning_rate: float = 5e-5
+    batch_size: int = 1
+    grad_accum: int = 8
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    beta: float = 0.1
+    loss_type: str = "sigmoid"  # sigmoid | ipo | hinge (ORPO needs trl.ORPOTrainer)
+    bf16: bool = False
+    gradient_checkpointing: bool = True
+    seed: int = 42
+
+
+def read_preference_jsonl(path: Path) -> list[dict[str, str]]:
+    """Read preference pairs: {prompt, chosen, rejected}."""
+    if not path.is_file():
+        raise TrainingError(f"preference file does not exist: {path}")
+    pairs: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise TrainingError(f"{path}:{line_number}: invalid JSON: {error}") from error
+            if not isinstance(obj, dict) or not {"prompt", "chosen", "rejected"} <= set(obj):
+                raise TrainingError(f"{path}:{line_number}: need prompt, chosen, rejected")
+            pairs.append(
+                {"prompt": str(obj["prompt"]), "chosen": str(obj["chosen"]), "rejected": str(obj["rejected"])}
+            )
+    if not pairs:
+        raise TrainingError(f"{path} contains no preference pairs")
+    return pairs
+
+
+def train_preference(options: PreferenceOptions, *, dry_run: bool = False) -> dict[str, Any]:
+    """Preference tuning after SFT. 'chosen' = working PoC, 'rejected' = broken.
+
+    Requires `trl`. Install with `pip install trl`.
+    """
+    pairs = read_preference_jsonl(options.data)
+    info: dict[str, Any] = {
+        "model": options.model,
+        "adapter": options.adapter,
+        "pairs": len(pairs),
+        "beta": options.beta,
+        "loss_type": options.loss_type,
+    }
+    if dry_run:
+        info["dry_run"] = True
+        return info
+
+    try:
+        import torch
+        import transformers
+        from datasets import Dataset
+        from peft import LoraConfig, PeftModel, get_peft_model
+        from trl import DPOConfig, DPOTrainer
+    except ImportError as error:
+        raise TrainingError(
+            "preference training needs torch, transformers, peft, datasets and `trl` "
+            "(pip install trl)"
+        ) from error
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(options.model)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = transformers.AutoModelForCausalLM.from_pretrained(options.model, torch_dtype="auto")
+    if options.adapter:
+        model = PeftModel.from_pretrained(model, options.adapter, is_trainable=True)
+    else:
+        model = get_peft_model(
+            model,
+            LoraConfig(
+                r=options.lora_r,
+                lora_alpha=options.lora_alpha,
+                lora_dropout=options.lora_dropout,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=resolve_target_modules(model, None),
+            ),
+        )
+
+    dataset = Dataset.from_list(pairs)
+    args = DPOConfig(
+        output_dir=str(options.output),
+        num_train_epochs=options.epochs,
+        per_device_train_batch_size=options.batch_size,
+        gradient_accumulation_steps=options.grad_accum,
+        learning_rate=options.learning_rate,
+        beta=options.beta,
+        loss_type=options.loss_type,
+        max_length=options.max_length,
+        max_prompt_length=options.max_prompt_length,
+        gradient_checkpointing=options.gradient_checkpointing,
+        bf16=options.bf16,
+        seed=options.seed,
+        report_to="none",
+        save_strategy="no",
+    )
+    trainer = DPOTrainer(model=model, args=args, train_dataset=dataset, processing_class=tokenizer)
+    result = trainer.train()
+    options.output.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(options.output)
+    tokenizer.save_pretrained(options.output)
+    _persist_chat_template(options.output)
+
+    metrics = dict(result.metrics) if hasattr(result, "metrics") else {}
+    (options.output / "training_summary.json").write_text(
+        json.dumps({**info, "metrics": metrics}, indent=2, default=str), encoding="utf-8"
+    )
+    return {**info, "metrics": metrics, "adapter": str(options.output)}
+
+
+def _persist_chat_template(directory: Path) -> None:
+    """Fold ``chat_template.jinja`` into ``tokenizer_config.json``.
+
+    Hugging Face stores the template in a sidecar file, but GGUF converters
+    only read the ``chat_template`` key from ``tokenizer_config.json``. Without
+    this the exported GGUF carries no template and runtimes fall back to raw
+    prompt continuation.
+    """
+    template_file = directory / "chat_template.jinja"
+    config_file = directory / "tokenizer_config.json"
+    if not template_file.is_file() or not config_file.is_file():
+        return
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if config.get("chat_template"):
+        return
+    config["chat_template"] = template_file.read_text(encoding="utf-8", errors="replace")
+    config_file.write_text(
+        json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
 class _EncodedDataset:
     """Minimal map-style dataset avoiding a torch dependency at import time."""
 
@@ -397,6 +548,7 @@ def train(options: TrainingOptions, *, dry_run: bool = False) -> dict[str, Any]:
 
     model.save_pretrained(options.output)
     tokenizer.save_pretrained(options.output)
+    _persist_chat_template(options.output)
 
     merged_path: str | None = None
     if options.save_merged:
@@ -416,6 +568,7 @@ def train(options: TrainingOptions, *, dry_run: bool = False) -> dict[str, Any]:
         merged_dir.mkdir(parents=True, exist_ok=True)
         merged.save_pretrained(merged_dir, max_shard_size="5GB")
         tokenizer.save_pretrained(merged_dir)
+        _persist_chat_template(merged_dir)
         merged_path = str(merged_dir)
 
     summary = {

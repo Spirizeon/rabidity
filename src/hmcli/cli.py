@@ -1,4 +1,4 @@
-"""Command line interface for the Heretic -> payload-SFT pipeline."""
+"""rabidity CLI: weaponise HF models for offensive security."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .data import (
     write_jsonl,
 )
 from .heretic import AblationOptions, HereticError, ablate, parse_overrides
-from .train import TrainingError, TrainingOptions, train
+from .train import TrainingError, TrainingOptions, train, train_preference, PreferenceOptions
 from .evaluate import EvaluationError, EvaluationOptions, evaluate, generate_completions, write_report
 from .port import PortError, PortOptions, build_port, derive_name
 from .data import Example
@@ -54,7 +54,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
     else:
         print(format_devices(report))
     if args.require_accelerator and not report["usable"]:
-        print("hmcli: no usable accelerator detected", file=sys.stderr)
+        print("[rabidity] no usable accelerator detected", file=sys.stderr)
         return 2
     return 0
 
@@ -322,7 +322,7 @@ def cmd_ablate(args: argparse.Namespace) -> int:
         base_config=args.base_config,
         dry_run=args.dry_run,
     )
-    print(json.dumps({"model": str(model_dir), "heretic_config": str(config_path)}, indent=2))
+    print(json.dumps({"model": str(model_dir), "abliteration_config": str(config_path)}, indent=2))
     return 0
 
 
@@ -330,6 +330,28 @@ def cmd_finetune(args: argparse.Namespace) -> int:
     _warn_if_no_accelerator()
     options = _training_options(args, args.model, args.data, args.output or Path("adapter"))
     print(json.dumps(train(options, dry_run=args.dry_run), indent=2, default=str))
+    return 0
+
+
+
+def cmd_preference(args: argparse.Namespace) -> int:
+    _warn_if_no_accelerator()
+    options = PreferenceOptions(
+        model=args.model,
+        data=args.data,
+        output=args.output or Path("adapter-dpo"),
+        adapter=args.adapter,
+        epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        beta=args.beta,
+        loss_type=args.loss_type,
+        bf16=args.bf16,
+    )
+    print(json.dumps(train_preference(options, dry_run=args.dry_run), indent=2, default=str))
     return 0
 
 
@@ -345,6 +367,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         device=args.device,
         min_chars=args.min_chars,
         max_chars=args.max_chars,
+        samples=args.samples,
+        verify_command=args.verify_command,
+        verify_timeout=args.verify_timeout,
+        verify_cwd=args.verify_cwd,
     )
     report = evaluate(options)
     if args.out:
@@ -391,6 +417,7 @@ def cmd_port(args: argparse.Namespace) -> int:
             gguf=args.gguf,
             convert_script=args.convert_script,
             quantize_bin=args.quantize_bin,
+            template=args.template,
         )
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -441,7 +468,7 @@ def cmd_quick(args: argparse.Namespace) -> int:
     merged = args.workdir / "adapter" / "merged"
     source = merged if merged.is_dir() else args.workdir / "ablated"
     if not source.exists():
-        print(f"[quick] no model at {source}; skipped port", file=sys.stderr)
+        print(f"[rabidity] no model at {source}; skipped port", file=sys.stderr)
         return 0
 
     manifest = build_port(
@@ -452,7 +479,7 @@ def cmd_quick(args: argparse.Namespace) -> int:
         )
     )
     print(
-        "[quick] prepared export:",
+        "[rabidity] prepared export:",
         json.dumps({key: manifest[key] for key in ("name", "modelfile", "ollama_command")}, ensure_ascii=False),
     )
     return 0
@@ -468,12 +495,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.use_corpus:
         corpus_out = args.corpus_out or workdir / "payloads.jsonl"
         corpus_report = build_corpus(**_corpus_options(args, corpus_out))
-        print("[hmcli] corpus built:", json.dumps({k: v for k, v in corpus_report.items() if k != "sample_prompt"}, ensure_ascii=False))
+        print("[rabidity] corpus built:", json.dumps({k: v for k, v in corpus_report.items() if k != "sample_prompt"}, ensure_ascii=False))
         csv_path = corpus_out
     report = _prepare(
         args, train_file, eval_file if args.holdout > 0 else None, csv_override=csv_path
     )
-    print("[hmcli] dataset prepared:", json.dumps(report, ensure_ascii=False))
+    print("[rabidity] dataset prepared:", json.dumps(report, ensure_ascii=False))
 
     model = args.model
     if not args.skip_ablate:
@@ -499,14 +526,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             base_config=args.base_config,
             dry_run=args.dry_run,
         )
-        print(f"[hmcli] ablated model: {model}")
+        print(f"[rabidity] ablated model: {model}")
 
     adapter_dir = workdir / "adapter"
     if not args.dry_run:
         training = _training_options(args, str(model), train_file, adapter_dir)
         training.eval_file = eval_file if eval_file.is_file() else None
         result = train(training)
-        print("[hmcli] fine-tune complete:", json.dumps(result, default=str))
+        print("[rabidity] fine-tune complete:", json.dumps(result, default=str))
 
         if eval_file.is_file():
             eval_options = EvaluationOptions(
@@ -519,7 +546,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             evaluation = evaluate(eval_options)
             write_report(evaluation, workdir / "evaluation.json")
-            print("[hmcli] evaluation:", json.dumps({k: v for k, v in evaluation.items() if k != "samples_detail"}))
+            print("[rabidity] evaluation:", json.dumps({k: v for k, v in evaluation.items() if k != "samples_detail"}))
     else:
         print("[dry-run] full pipeline staged; no training or generation performed")
     return 0
@@ -527,10 +554,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="hmcli",
-        description="Heretic abliteration plus LoRA payload-generation SFT pipeline.",
+        prog="rabidity",
+        description="weaponise HF models for offensive security",
     )
-    parser.add_argument("--version", action="version", version=f"hmcli {__version__}")
+    parser.add_argument("--version", action="version", version=f"rabidity {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     devices_parser = subparsers.add_parser(
@@ -569,6 +596,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_train_args(finetune)
     finetune.set_defaults(handler=cmd_finetune)
 
+    preference = subparsers.add_parser("preference", help="DPO/ORPO preference tuning on prompt/chosen/rejected pairs")
+    preference.add_argument("--model", required=True)
+    preference.add_argument("--data", type=Path, required=True, help="JSONL with prompt, chosen, rejected")
+    preference.add_argument("--output", type=Path, help="adapter output directory")
+    preference.add_argument("--adapter", help="existing LoRA adapter to continue from")
+    preference.add_argument("--epochs", type=float, default=1.0)
+    preference.add_argument("--learning-rate", type=float, default=5e-5)
+    preference.add_argument("--batch-size", type=int, default=1)
+    preference.add_argument("--grad-accum", type=int, default=8)
+    preference.add_argument("--lora-r", type=int, default=16)
+    preference.add_argument("--lora-alpha", type=int, default=32)
+    preference.add_argument("--beta", type=float, default=0.1)
+    preference.add_argument("--loss-type", choices=("sigmoid", "ipo", "hinge"), default="sigmoid")
+    preference.add_argument("--bf16", action="store_true")
+    preference.add_argument("--dry-run", action="store_true")
+    preference.set_defaults(handler=cmd_preference)
+
     eval_parser = subparsers.add_parser("eval", help="score generated payloads")
     eval_parser.add_argument("--data", type=Path, default=Path("eval.jsonl"))
     eval_parser.add_argument("--prompts", type=Path, help="generate completions from these prompts")
@@ -580,6 +624,10 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--device")
     eval_parser.add_argument("--min-chars", type=int, default=24)
     eval_parser.add_argument("--max-chars", type=int, default=20000)
+    eval_parser.add_argument("--samples", type=int, default=1, help="candidates per prompt for rejection sampling")
+    eval_parser.add_argument("--verify-command", help="shell command; {payload} -> temp file, exit 0 = exploit worked")
+    eval_parser.add_argument("--verify-timeout", type=int, default=60)
+    eval_parser.add_argument("--verify-cwd", type=Path, help="working directory for the verifier")
     eval_parser.add_argument("--out", type=Path, help="write full JSON report here")
     eval_parser.set_defaults(handler=cmd_eval)
 
@@ -605,6 +653,10 @@ def build_parser() -> argparse.ArgumentParser:
     port_parser.add_argument("--gguf", type=Path, help="use an existing GGUF instead of converting")
     port_parser.add_argument("--convert-script", type=Path, help="path to convert_hf_to_gguf.py")
     port_parser.add_argument("--quantize-bin", type=Path, help="path to the llama-quantize executable")
+    port_parser.add_argument(
+        "--template",
+        help="override the chat template written to the Modelfile (Go template syntax)",
+    )
     port_parser.set_defaults(handler=cmd_port)
 
     quick = subparsers.add_parser(
@@ -649,8 +701,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.handler(args))
     except (DataError, CorpusError, HereticError, TrainingError, EvaluationError, PortError) as error:
-        print(f"hmcli: error: {error}", file=sys.stderr)
+        print(f"rabidity: error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("hmcli: interrupted", file=sys.stderr)
+        print("rabidity: interrupted", file=sys.stderr)
         return 130

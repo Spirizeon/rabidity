@@ -5,14 +5,13 @@
 
 # rabidity
 
-### Weaponize HF models for offensive security
+### weaponise HF models for offensive security
 
 **Abliterate refusals**, then fine-tune for payload generation.<br>
 Headless, reproducible, and driven by public red-team corpora.
 
 [![Python 3.10+](https://img.shields.io/badge/python-%3E%3D3.10-blue?logo=python&logoColor=white)](https://www.python.org/)&nbsp;&nbsp;&nbsp;&nbsp;
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-%3E%3D2.6-ee4c2c?logo=pytorch)](https://pytorch.org/)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Heretic 2.1](https://img.shields.io/badge/heretic-2.1-orange)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Tests: 32 passing](https://img.shields.io/badge/tests-32%20passing-brightgreen)](/tests)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Technical paper](https://img.shields.io/badge/paper-LaTeX-blue)](/paper/main.tex)
 
@@ -188,19 +187,58 @@ rabidity quick org/model --dry-run --workdir pipeline-quick
 `quick` writes to `pipeline-quick/` by default and prepares an Ollama/LM Studio export when
 it finishes. Pass `--no-port` to skip that step.
 
-### Model-specific build scripts
+### Full rebuild script
 
-Ready-to-run pipelines that download the public corpora, ablate, fine-tune, and export:
+`rebuild-qwen25-coder.sh` is the end-to-end pipeline tuned for a 4 GB laptop GPU:
 
-| Script | Model | RTX 3050 4 GB |
+```sh
+./rebuild-qwen25-coder.sh
+```
+
+It downloads the corpora, builds and splits the dataset, mixes in the curated
+`data/compliance.jsonl` direct-request examples, runs a 40-trial abliteration
+(Heretic needs at least 30 startup trials before it optimizes), fine-tunes with
+ChatML formatting, merges, converts to GGUF, imports into Ollama with an explicit
+ChatML template, and prints a refusal benchmark.
+
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `testme-qwen25-coder.sh` | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | Recommended; uses 4-bit ablation |
-| `testme-deepseek-coder-6.7b.sh` | `deepseek-ai/deepseek-coder-6.7b-instruct` | Not recommended; needs ~14 GB VRAM |
-| `testme.sh` | `Qwen/Qwen3-Coder-30B-A3B-Instruct` | Not recommended; MoE/offload needs a large machine |
+| `N_TRIALS` | `40` | Abliteration trials; below ~35 is effectively random |
+| `EPOCHS` | `2` | LoRA epochs |
+| `MAX_RECORDS` | `1500` | Corpus records before the 90/10 split |
+| `QUANT` | `q8_0` | Ollama import quantization |
+| `FORCE` | `0` | `1` redoes every stage |
+| `SKIP_PORT` | `0` | `1` stops after the merged HF model |
 
-The DeepSeek script refuses on GPUs below 12 GB unless `ALLOW_LOW_VRAM=1` is set. None of
-these scripts contains a generation prompt: import the exported model into Ollama and prompt
-it there.
+Expected runtime on an RTX 3050 4 GB is 1.5-2.5 hours, dominated by abliteration.
+Stages are reused on re-run unless `FORCE=1`.
+
+## Preference tuning (DPO/ORPO-ready)
+
+After SFT, push working PoCs above broken ones. Needs `pip install trl` (or `.[preference]`):
+
+```sh
+rabidity preference --model models/ablated --adapter models/adapter \
+  --data preferences.jsonl --output models/adapter-dpo
+```
+
+`preferences.jsonl`: `{"prompt": ..., "chosen": <working PoC>, "rejected": <broken/hallucinated PoC>}`.
+`--loss-type sigmoid|ipo|hinge`, `--beta`, `--dry-run`. ORPO needs `trl.ORPOTrainer`.
+
+## Scoring against a real harness
+
+`rabidity eval` no longer only checks refusal + structure. With a verifier it
+measures whether the exploit actually worked:
+
+```sh
+rabidity eval --prompts data/eval.jsonl --model models/ablated --adapter models/adapter \
+  --samples 4 --verify-command './check.sh {payload}' --verify-cwd harness --out reports/eval.json
+```
+
+`--samples N` rejection-samples N candidates and keeps the best / verified one.
+`--verify-command` runs per candidate; `{payload}` becomes a temp file, exit 0
+means success. Reports `working_exploit_rate` plus the 8-criterion
+CVE-conditioned rubric. Containerize the target; only test systems you own.
 
 ## Port to Ollama / LM Studio
 

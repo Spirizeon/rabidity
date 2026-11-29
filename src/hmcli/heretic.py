@@ -1,4 +1,4 @@
-"""Headless driver around the Heretic (heretic-llm) abliteration tool."""
+"""Headless driver for the abliteration engine behind ``rabidity ablate``."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ _MODIFIER_PLUGINS = {
 
 
 class HereticError(RuntimeError):
-    """Raised when Heretic is missing, fails, or produces no usable model."""
+    """Raised when abliteration fails or produces no usable model."""
 
 
 @dataclass
@@ -92,7 +92,7 @@ def deep_merge(base: Mapping[str, Any], updates: Mapping[str, Any]) -> dict[str,
 
 
 def build_config(options: AblationOptions, base: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Build the Heretic TOML settings object for a non-interactive run."""
+    """Build the abliteration TOML settings object for a non-interactive run."""
     overrides: dict[str, Any] = {
         "model": options.model,
         "n_trials": options.n_trials,
@@ -157,14 +157,14 @@ def render_toml(config: Mapping[str, Any], prefix: str = "") -> str:
 
 
 def write_config(config: Mapping[str, Any], path: Path) -> Path:
-    """Write the generated Heretic config to ``path``."""
+    """Write the generated abliteration config to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_toml(config), encoding="utf-8")
     return path
 
 
 def find_heretic(explicit: str | None = None) -> str:
-    """Locate the Heretic executable."""
+    """Locate the abliteration executable."""
     if explicit:
         # The subprocess runs from the Heretic workdir, so a relative path
         # given on the command line must be anchored to the invocation cwd.
@@ -177,16 +177,16 @@ def find_heretic(explicit: str | None = None) -> str:
     found = which("heretic")
     if not found:
         raise HereticError(
-            "heretic executable not found; install it with `pip install -U heretic-llm` "
+            "abliteration engine not found; install heretic-llm "
             "or pass --heretic-bin"
         )
     return found
 
 
 def verify_output(output: Path) -> Path:
-    """Check that Heretic actually produced a loadable model directory."""
+    """Check that abliteration actually produced a loadable model directory."""
     if not output.is_dir():
-        raise HereticError(f"Heretic did not create output directory: {output}")
+        raise HereticError(f"no output directory was created: {output}")
     markers = ("config.json", "adapter_config.json", "model.safetensors.index.json")
     if not any((output / marker).exists() for marker in markers):
         raise HereticError(f"{output} does not look like a model directory")
@@ -200,7 +200,7 @@ def ablate(
     base_config: Path | None = None,
     dry_run: bool = False,
 ) -> tuple[Path, Path]:
-    """Run Heretic and return (model_directory, generated_config_path)."""
+    """Run abliteration and return (model_directory, generated_config_path)."""
     base: dict[str, Any] = {}
     if base_config is not None:
         if not base_config.is_file():
@@ -233,8 +233,8 @@ def ablate(
         command = [find_heretic(heretic_bin) if not dry_run else (heretic_bin or "heretic")]
 
     if dry_run:
-        print(f"[dry-run] cd {options.workdir}")
-        print(f"[dry-run] HERETIC_CONFIG_FILE={config_path} " + " ".join(command))
+        print(f"[rabidity] dry-run cd {options.workdir}")
+        print(f"[rabidity] dry-run config={config_path} " + " ".join(command))
         return options.output, config_path
 
     options.output.mkdir(parents=True, exist_ok=True)
@@ -243,5 +243,5 @@ def ablate(
     except OSError as error:
         raise HereticError(f"could not execute {command[0]}: {error}") from error
     if completed.returncode != 0:
-        raise HereticError(f"Heretic exited with status {completed.returncode}")
+        raise HereticError(f"abliteration exited with status {completed.returncode}")
     return verify_output(options.output), config_path

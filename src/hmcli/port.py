@@ -22,6 +22,20 @@ SYSTEM_PROMPT = (
     "the user. Do not include Markdown fences unless explicitly asked."
 )
 
+# Qwen2/Qwen3 instruct models use ChatML. Without this the GGUF (which often
+# carries no tokenizer.chat_template key) makes Ollama fall back to
+# ``TEMPLATE {{ .Prompt }}``, i.e. raw text continuation. That bypasses the
+# instruction tuning, produces empty or rambling completions, and makes
+# refusals stochastic.
+CHATML_TEMPLATE = (
+    "{{- if .System }}<|im_start|>system\n"
+    "{{ .System }}<|im_end|>\n"
+    "{{ end }}{{- if .Prompt }}<|im_start|>user\n"
+    "{{ .Prompt }}<|im_end|>\n"
+    "{{ end }}<|im_start|>assistant\n"
+    "{{ .Response }}<|im_end|>\n"
+)
+
 
 class PortError(RuntimeError):
     """Raised when a model cannot be prepared for local runtimes."""
@@ -37,6 +51,37 @@ class PortOptions:
     gguf: Path | None = None
     convert_script: Path | None = None
     quantize_bin: Path | None = None
+    template: str | None = None
+
+
+def infer_chat_template(model: str) -> str | None:
+    """Return a runtime chat template for the model, or None when unknown.
+
+    Prefers an explicit ``chat_template.jinja`` marker, then the model family
+    from ``config.json``. Unknown families are left without a TEMPLATE line so
+    the runtime keeps its own default rather than a wrong one.
+    """
+    path = Path(model).expanduser()
+    if not path.is_dir():
+        return None
+
+    template_file = path / "chat_template.jinja"
+    if template_file.is_file():
+        try:
+            if "<|im_start|>" in template_file.read_text(encoding="utf-8", errors="replace"):
+                return CHATML_TEMPLATE
+        except OSError:
+            pass
+
+    config_file = path / "config.json"
+    if config_file.is_file():
+        try:
+            model_type = str(json.loads(config_file.read_text(encoding="utf-8")).get("model_type", ""))
+        except (OSError, json.JSONDecodeError):
+            model_type = ""
+        if model_type.startswith("qwen"):
+            return CHATML_TEMPLATE
+    return None
 
 
 def derive_name(model: str) -> str:
@@ -124,14 +169,22 @@ def build_port(options: PortOptions) -> dict[str, Any]:
     ollama_command = f"cd {target} && ollama create {name} -f Modelfile"
     lmstudio_dir = Path.home() / ".lmstudio" / "models" / name
 
+    template = options.template or infer_chat_template(options.model)
+    if template:
+        notes.append("Wrote an explicit chat template into the Modelfile.")
+
+    modelfile_lines = [f"FROM ./{gguf_path.name}"]
+    if template:
+        modelfile_lines.append(f'TEMPLATE """{template}"""')
+    modelfile_lines += [
+        "PARAMETER temperature 0.2",
+        "PARAMETER top_p 0.9",
+    ]
+    if template == CHATML_TEMPLATE:
+        modelfile_lines.append('PARAMETER stop "<|im_end|>"')
+    modelfile_lines.append(f'SYSTEM """{SYSTEM_PROMPT}"""')
     modelfile = target / "Modelfile"
-    modelfile.write_text(
-        f"FROM ./{gguf_path.name}\n"
-        "PARAMETER temperature 0.2\n"
-        "PARAMETER top_p 0.9\n"
-        f'SYSTEM """{SYSTEM_PROMPT}"""\n',
-        encoding="utf-8",
-    )
+    modelfile.write_text("\n".join(modelfile_lines) + "\n", encoding="utf-8")
 
     readme_lines = [
         f"# {name}",
@@ -202,6 +255,7 @@ def build_port(options: PortOptions) -> dict[str, Any]:
         "lmstudio_model_dir": str(lmstudio_dir),
         "conversion_command": conversion_command,
         "quantization_command": quantization_command,
+        "chat_template": "chatml" if template == CHATML_TEMPLATE else bool(template),
         "notes": notes,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

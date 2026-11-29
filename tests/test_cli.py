@@ -174,7 +174,7 @@ class CliTests(unittest.TestCase):
     def test_missing_dataset_error_is_clean(self):
         result = run_cli("inspect", "--csv", Path("does-not-exist.csv"))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("hmcli: error:", result.stderr)
+        self.assertIn("rabidity: error:", result.stderr)
 
 
 if __name__ == "__main__":

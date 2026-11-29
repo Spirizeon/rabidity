@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hmcli"
+name = "rabidity"
 version = "0.1.0"
-description = "CLI pipeline: Heretic abliteration plus LoRA SFT for payload generation"
+description = "weaponise HF models for offensive security"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.6",
@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 heretic = ["heretic-llm>=2.1"]
+preference = ["trl>=0.9", "datasets>=2.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

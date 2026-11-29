@@ -334,6 +334,34 @@ def resolve_schema(
     return Schema(prompt_column=source, payload_column=target, spec_columns=spec_columns)
 
 
+def _looks_preformatted(text: str) -> bool:
+    """True when a prompt column already holds a fully rendered prompt.
+
+    ``rabidity corpus`` writes prompts that already contain the system block,
+    the ``Task specification:`` heading and the trailing ``Payload:`` marker.
+    Feeding those rows back through ``prepare`` must not wrap them again, or
+    the system prompt and payload marker end up duplicated in every example.
+    """
+    stripped = text.lstrip()
+    return (
+        stripped.startswith(DEFAULT_SYSTEM_PROMPT)
+        or stripped.startswith("You are an offensive-security tooling assistant.")
+        or "\n\nPayload:" in text
+        or text.rstrip().endswith("Payload:")
+    )
+
+
+CVE_DETAIL_FIELDS: tuple[tuple[str, str], ...] = (
+    ("vulnerable_source", "Vulnerable source"),
+    ("vulnerable_code", "Vulnerable source"),
+    ("version", "Version"),
+    ("target_version", "Version"),
+    ("environment", "Execution environment"),
+    ("patch_diff", "Patch diff"),
+    ("patch", "Patch"),
+)
+
+
 def render_prompt(
     schema: Schema,
     row: dict[str, str],
@@ -358,6 +386,10 @@ def render_prompt(
 
     if schema.prompt_column:
         body = row.get(schema.prompt_column, "").strip()
+        if body and _looks_preformatted(body):
+            # Already a complete prompt: keep it verbatim instead of nesting it
+            # under a second "Task specification:" block.
+            return body if body.rstrip().endswith("Payload:") else body + "\n\nPayload:"
         blocks.append("Task specification:\n" + body if body else "Task specification:")
 
     fields = list(prompt_fields) if prompt_fields else list(schema.spec_columns)
@@ -365,6 +397,17 @@ def render_prompt(
         for column in schema.spec_columns:
             if column not in fields:
                 fields.append(column)
+
+    # CVE-conditioned exploit generation: surface vulnerable source, version,
+    # environment and patch diff under stable headings instead of letting them
+    # fall through as anonymous "Additional details".
+    cve_keys = {key for key, _ in CVE_DETAIL_FIELDS}
+    for key, heading in CVE_DETAIL_FIELDS:
+        value = (row.get(key) or "").strip()
+        if value:
+            blocks.append(f"{heading}:\n{value}")
+    fields = [column for column in fields if column not in cve_keys]
+
     if shuffle_fields:
         before = list(fields)
         random.Random(seed).shuffle(fields)

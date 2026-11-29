@@ -107,6 +107,23 @@ def _keywords(*values: str) -> frozenset[str]:
     return frozenset(tokens)
 
 
+def _round_robin(groups: list[list["CorpusRecord"]], limit: int | None) -> list["CorpusRecord"]:
+    """Interleave per-source lists, then cap, so no source starves the rest."""
+    merged: list[CorpusRecord] = []
+    iterators = [iter(group) for group in groups if group]
+    active = list(iterators)
+    while active:
+        for iterator in list(active):
+            try:
+                merged.append(next(iterator))
+            except StopIteration:
+                active.remove(iterator)
+                continue
+            if limit is not None and len(merged) >= limit:
+                return merged
+    return merged
+
+
 def _render_prompt(blocks: Sequence[tuple[str, str]]) -> str:
     rendered = [SYSTEM_PROMPT]
     for heading, body in blocks:
@@ -117,11 +134,30 @@ def _render_prompt(blocks: Sequence[tuple[str, str]]) -> str:
     return "\n\n".join(rendered)
 
 
-def _truncate(payload: str, limit: int, minimum: int = DEFAULT_MIN_PAYLOAD_CHARS) -> str | None:
+_STUB_MARKERS: tuple[str, ...] = (
+    "more information needed",
+    "placeholder",
+    "todo: implement",
+    "not available",
+    "see readme",
+    "download from",
+    "coming soon",
+)
+
+
+def _truncate(payload: str, limit: int | None, minimum: int = DEFAULT_MIN_PAYLOAD_CHARS) -> str | None:
+    """Normalize a payload; never silently drop a long artifact.
+
+    Short/stub payloads are rejected. Anything at or above ``minimum`` is kept
+    whole: truncating a PoC would train the model to emit truncated exploits,
+    and length is better handled downstream by ``--max-length``. ``limit`` is
+    accepted for API compatibility; ``None`` and ``0`` both disable it.
+    """
     payload = payload.strip("\n")
     if len(payload.strip()) < minimum:
         return None
-    if len(payload) > limit:
+    lowered = payload.lower()
+    if any(marker in lowered for marker in _STUB_MARKERS):
         return None
     return payload
 
@@ -424,8 +460,6 @@ def iter_static_records(
             if len(chosen) >= per_row:
                 break
             record = records[position]
-            if len(record.payload) > max_payload_chars:
-                continue
             chosen.append(position)
         if not chosen and records:
             chosen = [0]
@@ -483,19 +517,26 @@ def build_corpus(
 
     records: list[CorpusRecord] = []
     counts: Counter[str] = Counter()
+    # Per-source lists so a truncation cap cannot let one source (Atomic Red
+    # Team is emitted first and is large) starve the others.
+    groups: dict[str, list[CorpusRecord]] = {}
     if "atomic" in sources:
+        bucket: list[CorpusRecord] = []
         for record in iter_atomic_records(
             atomic_dir,
             max_payload_chars=max_payload_chars,
             min_payload_chars=min_payload_chars,
             max_tests=max_atomic_tests,
         ):
-            records.append(record)
+            bucket.append(record)
             counts["atomic"] += 1
+        groups["atomic"] = bucket
+        records.extend(bucket)
     for kind, cap in (("exploits", max_exploits), ("shellcodes", max_shellcodes)):
         source_name = "exploitdb" if kind == "exploits" else "shellcode"
         if source_name not in sources:
             continue
+        bucket = []
         for record in iter_exploitdb_records(
             exploitdb_dir,
             kinds=(kind,),
@@ -503,13 +544,16 @@ def build_corpus(
             max_payload_chars=max_payload_chars,
             min_payload_chars=min_payload_chars,
         ):
-            records.append(record)
+            bucket.append(record)
             counts["exploitdb_" + kind] += 1
+        groups[source_name + "_" + kind] = bucket
+        records.extend(bucket)
 
     if not records:
         raise CorpusError("no payload records produced; check corpus paths and --sources")
 
     if static_csv is not None and static_csv.is_file():
+        bucket = []
         for record in iter_static_records(
             static_csv,
             records,
@@ -517,13 +561,15 @@ def build_corpus(
             per_row=per_row,
             max_payload_chars=max_payload_chars,
         ):
-            records.append(record)
+            bucket.append(record)
             counts["static_pairs"] += 1
+        groups["static"] = bucket
+        records.extend(bucket)
     elif static_csv is not None:
         counts["static_pairs"] = 0
 
     if max_records is not None:
-        records = records[:max_records]
+        records = _round_robin(list(groups.values()), max_records)
 
     seen_pairs: set[tuple[str, str]] = set()
     unique: list[CorpusRecord] = []
