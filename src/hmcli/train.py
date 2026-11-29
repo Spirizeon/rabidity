@@ -227,6 +227,10 @@ def build_training_arguments(
     }
 
     parameters = inspect.signature(transformers.TrainingArguments.__init__).parameters
+    if "per_device_eval_batch_size" in parameters:
+        kwargs["per_device_eval_batch_size"] = options.batch_size
+    if "eval_accumulation_steps" in parameters:
+        kwargs["eval_accumulation_steps"] = 1
     if options.device == "cpu":
         if "use_cpu" in parameters:
             kwargs["use_cpu"] = True
