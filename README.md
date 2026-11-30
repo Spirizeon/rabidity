@@ -4,9 +4,9 @@
 
 # rabidity
 
-### weaponise HF models for offensive security
+### Weaponise HF models for offensive security
 
-Headless pipeline: **abliterate refusals**, then **fine-tune** for payload generation.
+**abliterate refusals**, then **fine-tune** for payload generation. (now in rust!)
 
 </div>
 
