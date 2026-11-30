@@ -1,97 +1,83 @@
-<div align="center">
+# rabidity-rust
 
-<img width="128" alt="canvas" src="https://github.com/user-attachments/assets/39b52ceb-2248-47e8-b4bb-bca8fee4e891" />
+A single-crate Rust port of the `rabidity` payload-generation pipeline. It
+mirrors every command of the Python `hmcli`: `devices`, `inspect`, `prepare`,
+`corpus`, `ablate`, `finetune`, `preference`, `eval`, `generate`, `port`,
+`quick`, `run`. Pure data/corpus/port/scoring logic is native Rust; ML
+(training + generation) runs on a native Candle backend.
 
-# rabidity
+## Binaries
 
-### weaponise HF models for offensive security
+- `rabidity` (alias `hmcli`)
+- `compliance_corpus` — port of `scripts/compliance_corpus.py`
+- `tool_corpus` — port of `scripts/tool_corpus.py`
 
-Headless pipeline: **abliterate refusals**, then **fine-tune** for payload generation.
+## Features
 
-</div>
+```toml
+default = ["ml"]
+ml      = []          # Candle tensor backend + LoRA SFT + DPO + generation
+cuda    = ["ml", "candle-core/cuda"]   # NVIDIA CUDA
+rocm    = ["ml", "dep:candle-core-rocm"] # AMD ROCm/HIP
+metal   = ["ml", "candle-core/metal"]  # Apple Metal
+```
 
----
-<img width="1907" height="1034" alt="image" src="https://github.com/user-attachments/assets/ec492f63-4f1b-46cd-95e7-58e420ffba9f" />
+Build with no tensor stack: `cargo build --no-default-features`.
 
-## Quickstart
+## Build
+
+Cargo writes targets outside `/mnt/c` (the mount is small). Use:
 
 ```sh
-# 1. Install (PyTorch wheel matching your GPU first; see `rabidity --help` / docs)
-python -m venv .venv && . .venv/bin/activate
-pip install -U heretic-llm && pip install -e '.[heretic]'
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR=/tmp/opencode/rabidity-target
 
-# 2. Build a model (corpora -> abliterate -> SFT -> merge -> GGUF -> Ollama)
-bash scripts/download_corpora.sh
-bash rebuild-qwen25-coder.sh          # ~1.5-2.5 h on a 4 GB laptop GPU
+# CPU
+cargo build                       # default `ml`
+cargo build --no-default-features # pure pipeline only
 
-# 3. Use it
-ollama run Qwen2.5-Coder-1.5B-Instruct-rabidity
+# NVIDIA CUDA (requires CUDA toolkit + driver; feature `cuda`)
+cargo build --features cuda
+
+# AMD ROCm/HIP (requires ROCm + HIP + rocBLAS; hipcc; ROCM_PATH=/opt/rocm)
+cargo build --features rocm
+# inspect wiring without a ROCm runtime:
+cargo check --features rocm
+cargo metadata --features rocm
+
+# verify CUDA feature wiring (needs CUDA toolkit to fully build):
+cargo check --features cuda
 ```
 
-No tuning? `rabidity quick Qwen/Qwen2.5-Coder-1.5B-Instruct`. CPU smoke test: `rabidity quick tiny-random/qwen3`.
+## GPU device selection
 
-`rebuild-qwen25-coder.sh` env vars: `MODEL`, `NAME`, `N_TRIALS`, `EPOCHS`, `MAX_LENGTH`, `QUANT`, `FORCE`, `REUSE_CORPUS`, `SKIP_PORT`, `COMPLIANCE`, `MAX_RECORDS`.
+`--device` accepts `cpu`, `cuda`, `rocm`, `mps`, or `auto`. Native CUDA needs
+`--features cuda`; native ROCm needs `--features rocm`; Metal needs
+`--features metal`. `rabidity devices` reports what is usable.
 
-## Use rabidity from an AI agent
+## External tools
 
-Paste this to any agent that can run shell commands (OpenCode, Claude Code, …). It is self-contained; the agent does not need to read the rest of this README.
+- `ablate` shells out to `heretic`.
+- `port` shells out to llama.cpp `convert_hf_to_gguf.py`, `llama-quantize`,
+  `llama-export-lora`.
 
-```text
-You are inside the rabidity repository. Build me an offensive-security HF model
-end to end. Do NOT deploy any generated payload; test only on systems I own.
+## What is native vs delegated
 
-1. Environment: activate a venv, install a PyTorch wheel matching my accelerator,
-   then `pip install -U heretic-llm && pip install -e '.[heretic]'`.
-   Run `rabidity devices`. On Nix, set LD_LIBRARY_PATH to include a gcc-lib and
-   zlib store path. Fix failures before proceeding.
-2. Build: `bash scripts/download_corpora.sh`, then `bash rebuild-qwen25-coder.sh`.
-   Do NOT set FORCE=1 or rebuild corpora unless I say. Prefer smaller smoke runs
-   first (tiny model, `rabidity quick`, reduced N_TRIALS/EPOCHS/MAX_RECORDS).
-   Report the Heretic refusal metric (baseline vs after abliteration) and the
-   final refusal benchmark. Keep `data/`, `work/`, `exports/`, `*.jsonl`, `*.gguf`
-   out of git.
-3. Steer with env vars on rebuild-qwen25-coder.sh: MODEL, NAME, N_TRIALS, EPOCHS,
-   MAX_LENGTH, QUANT, REUSE_CORPUS=1, COMPLIANCE, SKIP_PORT=1.
-4. Verify, don't assume: `rabidity eval --prompts ... [--verify-command CMD]
-   [--samples N]`, `rabidity preference`, `rabidity port`. Never claim a payload
-   works unless a verifier ran it.
-5. Output: the model path/Ollama name, exact commands I can re-run, what was
-   checked and what was not. Ask me before installing system packages, using my
-   HF token, deleting data, or pushing to a remote.
-```
+Pure Rust: CSV/JSONL loading, group-aware splitting, corpus construction,
+compliance scoring, refusal markers, LLM-judge rubric parsing, Heretic config
+emission, GGUF/Modelfile emission, ChatML/DeepSeek/Llama3/Jinja chat templates,
+assistant-span label masking, RMSNorm/RoPE/GQA/SwiGLU, LoRA, AdamW + warmup +
+cosine + grad clipping/accumulation, completion-only SFT loss, DPO
+(sigmoid/ipo/hinge), KV-cache generation, temperature/top-p sampling, rejection
+sampling + verifier, merged safetensors export, PEFT-compatible adapter export.
 
-### OpenCode
+Delegated: `heretic` abliteration; llama.cpp GGUF conversion/quantization.
+
+## Tests
 
 ```sh
-# paste the block above, or:
-opencode run "<paste the block above>"
-# add repo context:
-opencode run "<paste the block above>" --file rebuild-qwen25-coder.sh
+CARGO_TARGET_DIR=/tmp/opencode/rabidity-target cargo test
 ```
 
-### Claude Code
-
-```sh
-claude "<paste the block above>"
-# from this directory; it can read README.md and run the shell commands
-```
-
-The same flow works for any MCP/CLI-capable agent; rabidity itself is just the `rabidity` CLI in this repo.
-
-
-## More
-
-Everything else is in `--help`:
-
-```sh
-rabidity --help
-rabidity <command> --help      # e.g. rabidity finetune --help
-rabidity devices               # accelerator check
-```
-
-Commands: `devices inspect prepare corpus ablate finetune preference eval generate port quick run`.
-`hmcli` is a compatibility alias; `python -m hmcli` works.
-
-- Technical detail & math: [`paper/main.tex`](paper/main.tex)
-- Fuller docs: [`docs/README-detailed.md`](docs/README-detailed.md)
-
+`tests/ml_smoke.rs` builds a synthetic Llama checkpoint and verifies forward,
+LoRA attach, and adapter gradients on Candle.
