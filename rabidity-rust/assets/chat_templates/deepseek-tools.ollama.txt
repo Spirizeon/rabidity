@@ -1,0 +1,18 @@
+{{- if .System }}{{ .System }}{{ end }}
+{{- if .Tools }}
+
+# Tools
+
+You have access to the following functions. Call one when it is needed.
+<tools>{{ range .Tools }}
+{"type": "function", "function": {{ json .Function }}}{{ end }}
+</tools>
+{{- end }}
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1}}
+{{- if eq .Role "user" }}<｜User｜>{{ .Content }}
+{{- else if eq .Role "assistant" }}<｜Assistant｜>{{ if .ToolCalls }}<｜tool▁calls▁begin｜>{{ range .ToolCalls }}<｜tool▁call▁begin｜>{{ .Function.Name }}<｜tool▁sep｜>{{ .Function.Arguments }}<｜tool▁call▁end｜>{{ end }}<｜tool▁calls▁end｜><｜end▁of▁sentence｜>{{ else }}{{ .Content }}<｜end▁of▁sentence｜>{{ end }}
+{{- else if eq .Role "tool" }}<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>{{ .Content }}<｜tool▁output▁end｜><｜tool▁outputs▁end｜>
+{{- end }}
+{{- if and $last (ne .Role "assistant") }}<｜Assistant｜>{{ end }}
+{{- end }}
