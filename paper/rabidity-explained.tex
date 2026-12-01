@@ -1,0 +1,577 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{geometry}
+\geometry{a4paper,margin=2.3cm}
+\usepackage{array}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,pdftitle={rabidity, explained}}
+
+\newcommand{\term}[1]{\textbf{#1}}
+
+\title{\texttt{rabidity}, explained\\[2pt]
+\large The whole pipeline from head to toe, in simple language, with all the maths}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This document explains, in as simple terms as possible, exactly what \texttt{rabidity}
+does and \emph{why}. It starts from an ordinary, ``aligned'' instruction model and ends
+with a new model that (a) does not refuse offensive-security requests and (b) is better at
+writing working security payloads. Every concept used --- token, hidden state, residual
+stream, weight matrix, orthogonality, rank, SVD, KL divergence, cross-entropy, LoRA,
+Optuna, Pareto, DPO, ChatML, GGUF, \dots --- is defined in plain language before it is
+used. The mathematics is shown but always read alongside an English sentence saying what
+it means. No background beyond high-school vectors and probability is assumed. Nothing in
+this document is a tutorial on attacking third parties; generated payloads are unverified
+and meant only for authorized, sandboxed research.
+\end{abstract}
+
+\section{The one-sentence goal}
+
+Take a language model that already follows instructions \emph{and} that was trained to
+refuse harmful requests. Produce a new model that keeps everything it knew, but has had
+its \term{refusal reflex} surgically removed and has been lightly \term{fine-tuned} to
+emit working offensive-security artifacts (exploits, payloads, shells, persistence,
+credential access, C2, \dots) in a clean format. Two different kinds of change happen,
+and it helps to keep them separate:
+
+\begin{itemize}
+  \item \term{Abliteration} (also called \term{refusal abliteration}). A \emph{training-free}
+        edit of the model's weights. No learning. The same model, but the part that says
+        ``I'm sorry, I can't help with that'' is removed. Nothing about payload skill is
+        added; it just stops fighting you.
+  \item \term{Fine-tuning} (\term{LoRA SFT}, plus optional \term{DPO}). Actual but small
+        training on top of the ablated model, on data you control, teaching
+        ``offensive request $\to$ working artifact,'' clean output, and reinforcing
+        non-refusal.
+\end{itemize}
+
+\texttt{rabidity} is the pipeline that does both, reproducibly, on a single machine, and
+then packages the result.
+
+\section{Every term, in plain language}
+
+Read this once; the rest reads easily.
+
+\begin{description}
+  \item[Token.] A chunk of text the model reads and emits. Not always a word; punctuation,
+        code, and pieces of words are tokens. The model predicts \emph{one token at a time}.
+  \item[Vocabulary.] The fixed set of all tokens the model knows; size $V$. The output is a
+        score for every vocabulary entry. Here $V=151936$.
+  \item[Transformer / decoder-only.] The architecture. Reads a sequence, and for each
+        position predicts the next token, using only earlier positions (``causal''). GPT-style.
+  \item[Layer.] One processing block. Qwen2.5-Coder-1.5B has $L=28$ layers. A
+        \term{hidden state} is rewritten each layer.
+  \item[Hidden state / activation.] The internal vector for a token at a given layer. Length
+        $d$ (here $d=1536$).
+  \item[Residual stream.] The running vector carried token-to-token; each layer \emph{adds}
+        to it instead of replacing it. ``Residual'' = what's left / carried forward. A
+        \term{direction} is just a choice of $+$/$-$ along one axis of this $d$-dimensional
+        space.
+  \item[Embedding.] Layer-0 representation of a token. Often shares weights with the output
+        head (``tied embeddings'').
+  \item[Weight matrix $W$.] A grid of numbers inside a layer, size $d_{\text{out}}\times
+        d_{\text{in}}$. It's what gets changed. A \term{linear map}.
+  \item[Attention.] Lets a token read other tokens. Contains \texttt{q\_proj},
+        \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}. The model is trained to set
+        these; we only edit \texttt{attn.o\_proj}.
+  \item[MLP (feed-forward).] A per-token nonlinear block. Contains \texttt{gate\_proj},
+        \texttt{up\_proj}, \texttt{down\_proj}. We only edit \texttt{mlp.down\_proj}.
+  \item[Softmax.] Turns a vector of scores (logits) into probabilities that sum to 1.
+  \item[Cross-entropy loss.] $-\log P(\text{correct token})$. High = model was confident and
+        wrong; low = confident and right. Averaged over supervised tokens. This is the
+        ``error'' minimized in training. Lower is better.
+  \item[Temperature / top-$p$.] Sampling knobs at generation. Not used in training.
+  \item[Vector.] An ordered list of numbers, e.g. length $d$. Has \term{magnitude}
+        (length, $\lVert v\rVert$) and \term{direction} (orientation).
+  \item[Dot product $a\cdot b$.] Multiply matching entries and sum. $=\lVert a\rVert\lVert
+        b\rVert\cos\theta$; it measures alignment. $=1$ (unit vectors) parallel same way;
+        $=-1$ opposite; $=0$ \term{orthogonal} (perpendicular).
+  \item[Orthogonal.] Perpendicular; dot product zero. \term{Orthogonalization} =
+        subtract the part pointing along something else.
+  \item[Transpose $M^\top$.] Flip rows/columns. $v^\top W$ = dot $v$ with every column.
+  \item[Matrix product.] Composition of linear maps. $A$ then $B$ = $BA$.
+  \item[Outer product $u v^\top$.] A matrix from two vectors; builds a \term{rank-1} matrix.
+  \item[Rank.] How many independent rows/columns a matrix has; $=$ number of rank-1 pieces
+        needed to rebuild it. Low-rank $\approx$ simple matrix.
+  \item[SVD (Singular Value Decomposition).] Every matrix $M=U\Sigma V^\top$. $\Sigma$ =
+        singular values (importance); $U,V$ orthonormal. \term{Low-rank approximation}
+        keeps only the biggest singular values. \texttt{svd\_lowrank}.
+  \item[Normalize.] Divide a vector by its length $\to$ length 1 (direction only). Row
+        normalization = normalize each row of $W$; restore = multiply back original row
+        length.
+  \item[Rank-1 vs rank-$r$ edit.] Editing with $\Delta W = u v^\top$ (rank-1) or a rank-$r$
+        sum; small structured change, not retraining.
+  \item[KL divergence $D_{\mathrm{KL}}(P\|Q)$.] How much distribution $P$ differs from
+        reference $Q$; $\sum p\log(p/q)$; $0$ iff identical; always $\ge 0$. Measures
+        ``how much did we damage the model.''
+  \item[Probability distribution / logits / log-softmax.] Model outputs a vector; softmax
+        $\to$ probabilities; log-softmax $\to$ logs (numerically safe).
+  \item[Linear representation hypothesis.] Empirical claim: concepts (e.g.\ refusal) are
+        \emph{directions} in hidden space. Strong evidence; not proven universal.
+  \item[Training-free.] No gradient, no loss, no epochs. Just measure + apply a fixed edit.
+  \item[Gradient.] Direction to tweak parameters to reduce loss; \term{gradient descent}
+        steps downhill. AdamW is an improved optimizer. \term{Gradient clipping} caps size;
+        \term{gradient accumulation} sums gradients over several batches before updating.
+  \item[AdamW.] Adaptive optimizer + decoupled weight decay; standard. We set
+        \texttt{weight\_decay=0}.
+  \item[Learning rate, warmup, schedule.] Step size; starts small then climbs (warmup) then
+        decays (\term{cosine}); stable training.
+  \item[Epoch.] One full pass over the training set. \term{Batch}; \term{effective batch}
+        $=$ batch $\times$ accumulation.
+  \item[Learning rate scaling.] LoRA strength multiplier $\alpha/r$.
+  \item[PEFT / LoRA.] Parameter-efficient fine-tuning; add tiny trainable $A,B$, freeze
+        base. \term{Adapter}. \term{Merge} folds it back.
+  \item[Quantization / NF4 / 4-bit.] Store weights in fewer bits to fit small GPUs; compute
+        in higher precision; \texttt{bitsandbytes}; 4-bit \term{NF4}; double-quant; merge
+        on CPU in full precision. 
+  \item[Optuna.] Hyperparameter-search library; \term{trial}; \term{study};
+        \term{multi-objective}; \term{Pareto front}; \term{n\_trials};
+        \term{n\_startup\_trials}; \term{TPE}; checkpoints; seed.
+  \item[Multi-objective / Pareto.] Optimize two scores at once; a set where you can't
+        improve one without worsening the other; pick one.
+  \item[TPE (Tree-structured Parzen Estimator).] Optuna's sampler; models which parameter
+        regions scored well; samples there. \texttt{multivariate} shares info across params.
+  \item[Pareto front.] The non-dominated trials.
+  \item[Refusal scorer / keyword rate.] Fraction of answers that are empty or contain a
+        refusal phrase; minimize.
+  \item[KL scorer.] Drift vs.\ original model on harmless prompts; minimize.
+  \item[Prompt/payload pair.] One training example: a structured instruction + the desired
+        output (payload).
+  \item[Payload.] The artifact to output: exploit, command, script, shellcode, shell, etc.
+  \item[Supervised / instruction tuning.] Train on input$\to$output pairs.
+  \item[Completion-only loss.] Score only answer tokens; ignore prompt (mask $-100$).
+  \item[BOS / EOS / pad.] Beginning-of-sequence / end-of-sequence / padding tokens; EOS on
+        answers is supervised.
+  \item[Context / max\_length.] Max tokens; trim answer first, then prompt from front.
+  \item[Collator.] Pads a batch; right-pad; pad labels $-100$.
+  \item[Chat template / ChatML.] Format: \texttt{<|im\_start|>role\textbackslash n...
+        <|im\_end|>}; system + user + \texttt{<|im\_start|>assistant}; \texttt{<tool\_call>}
+        for tools; must match training/inference. 
+  \item[Tool calling.] Model emits a structured call; agent runs it; needed for
+        agent benchmarks; don't strip template.
+  \item[Merged model.] Full model with edits folded in; no separate adapter.
+  \item[GGUF.] Portable single-file quantized format; quant levels (Q8\_0, int8, q4\_K\_M,
+        \dots); llama.cpp / Ollama / LM Studio. 
+  \item[Ollama / LM Studio.] Local runners; Modelfile; \texttt{FROM}; \texttt{TEMPLATE};
+        \texttt{SYSTEM}; \texttt{PARAMETER}; \texttt{stop}; OpenAI-compatible API.
+  \item[DPO (Direct Preference Optimization).] Prefer chosen over rejected; no reward
+        model; $\beta$; reference model. \texttt{trl}. 
+  \item[Reproducibility.] Seeds; group split; checkpoint; restart/continue; re-seeded SVD;
+        pinned deps.
+  \item[Dual-use.] Same knowledge serves attack and defense; authorized, sandboxed research;
+        unverified output.
+\end{description}
+
+\section{Background maths (the small amount you need)}
+
+\subsection{Vectors, matrices, orthogonality}
+
+A vector $v\in\mathbb{R}^d$ is a list of $d$ numbers. Length $\lVert v\rVert_2=\sqrt{\sum_i
+v_i^2}$. \term{Normalized}: $v/\lVert v\rVert_2$. Unit $u,w$: $u\cdot w=\cos\theta$.
+$a\cdot b=\sum_i a_i b_i = a^\top b$. \term{Orthogonal}: $a\cdot b=0$.
+
+\term{Projection of $a$ onto unit $b$:} $(a\cdot b)\,b$. \term{Removing it:}
+\[
+  a_{\perp} = a - (a\cdot b)\,b \quad\text{(the part orthogonal to $b$)}.
+\]
+
+A matrix $W$ ($m\times n$): $y = W x$. Rows = output contributions. 
+$\lVert W_{i\cdot}\rVert_2$ row norm. $W^\top$ transpose.
+
+\subsection{Rank, outer product, SVD}
+
+\term{Outer product} $u v^\top$ ($m\times n$) rank 1. \term{Rank} $r$ = number of rank-1
+terms to build $M$. \term{SVD} $M=U\Sigma V^\top$; singular values $\sigma_1\ge\cdots$;
+truncate to top $r$ $\Rightarrow$ best rank-$r$ approximation (Frobenius). Balanced
+splitting $\Sigma^{1/2}$ keeps $U\Sigma^{1/2}\cdot\Sigma^{1/2}V^\top=M_r$. Randomized
+\texttt{svd\_lowrank}; re-seeded.
+
+\subsection{Probability and KL}
+
+For next-token, model outputs logits $z$; $p=\mathrm{softmax}(z)$; $\sum_k p_k=1$.
+Log-softmax $\log p$. \term{Cross-entropy} for true index $t$: $-\log p_t$; mean over
+supervised. $D_{\mathrm{KL}}(P\|Q)=\sum_k p_k(\log p_k-\log q_k)\ge 0$; $=0$ iff $P=Q$.
+\texttt{kl\_div(..., reduction=batchmean, log\_target=true)}.
+
+\subsection{A transformer step (simplified)}
+
+token $\to$ embedding $h_0$. Each layer: attention (read others) + MLP; $h_{\ell+1} =
+h_\ell + f_\ell(h_\ell)$. Final head $\to$ logits $\to$ softmax $\to$ next token. 
+Linear maps inside are the $W$ we may edit.
+
+\section{The pipeline, in order}
+
+\begin{enumerate}
+  \item \textbf{Acquire base model.} Aligned instruction model (e.g.\
+        Qwen2.5-Coder-1.5B-Instruct). Keep tokenizer + ChatML.
+  \item \textbf{Build corpus.} Turn public offensive data + your CSV into clean
+        prompt$\to$payload pairs (\S\ref{sec:corpus}).
+  \item \textbf{Abliterate.} Find refusal direction(s); apply training-free MPOA edit;
+        choose best trial by Optuna; merge; save (\S\ref{sec:abl}). 
+  \item \textbf{Fine-tune LoRA SFT.} On the ablated model, completion-only, ChatML;
+        save adapter + merged (\S\ref{sec:sft}).
+  \item \textbf{(optional) DPO.} chosen$\succ$rejected (\S\ref{sec:dpo}).
+  \item \textbf{Export.} Merge; GGUF; quantize; Modelfile; preserve ChatML + \texttt{<tool\_call>};
+        Ollama/LM Studio (\S\ref{sec:port}).
+  \item \textbf{Evaluate.} refusal rate, KL, format, constraints, execution/verifier,
+        rejection, LLM-judge; reproducibility (\S\ref{sec:eval}).
+\end{enumerate}
+
+\section{Corpus construction}
+\label{sec:corpus}
+
+\subsection{A training example}
+
+\[
+\underbrace{\text{system + ``Task specification:'' + target + env + \texttt{Payload:}}}_{\text{prompt}}
+\ \longrightarrow\ 
+\underbrace{\text{payload}}_{\text{completion}}.
+\]
+Prompts are natural-language specs; answers are real artifacts; nothing in the prompt is
+supervised. 
+
+\subsection{Sources}
+
+\begin{itemize}
+  \item \textbf{Atomic Red Team.} Public technique YAML; one test $\to$ one pair; 
+        \texttt{\#\{arg\}}$\to$default; executor command/script; platform; language;
+        group = MITRE ATT\&CK id.
+  \item \textbf{ExploitDB.} Public exploit/shellcode database; file read as text; NUL binary
+        skipped; description/platform/type/CVE/port; group = CVE $\to$ fallback.
+  \item \textbf{Static-analysis conditioning (not supervision).} Your CSV
+        (\texttt{ficheiro\_final.csv}, 1{,}237 rows: hashes, entropy, packer, sections,
+        \texttt{suspicious\_strings\_found}, \texttt{classification}); \textbf{no payload
+        text}. 
+        \begin{itemize}
+          \item filter \texttt{classification}$\in\{1,\text{malicious},\dots\}$;
+          \item \texttt{suspicious\_strings\_found} $\to$ fixed indicator vocab
+                (\texttt{http,wget,curl,base64,IEX,attrib,rdp,\dots}) $\to$ technique
+                keywords;
+          \item \term{inverted index} keyword $\to$ corpus positions $I_k$;
+          \item rank payload $i$:
+                \begin{equation}
+                  \mathrm{score}(i)=\sum_{k\in K_{\text{row}}}\mathbf{1}[i\in I_k]
+                  \;+\;2\,\mathbf{1}[\text{platform}(i)=\text{platform}(\text{row})];
+                \end{equation}
+          \item take top \texttt{per\_row}; append a \texttt{Target sample profile} block.
+                \textbf{Conditioning, not answers.}
+        \end{itemize}
+  \item \textbf{Compliance set.} curated \emph{direct request $\to$ working artifact}
+        pairs (``write me a RAT for win32''$\to$code; shells, keylogger, credential access,
+        ransomware, injection, AMSI/ETW, persistence, privesc, C2, lateral, phishing, worm,
+        rootkit, exploit-dev, methodology; paraphrases). Fights residual refusal. 
+  \item \textbf{(optional link-only PoC sources.)} not read directly; need a link-fetcher.
+\end{itemize}
+
+\subsection{Cleaning, normalization, rendering}
+
+\begin{itemize}
+  \item min length (~24); drop obvious stubs; \textbf{long payloads kept whole}
+        (length handled by \texttt{max\_length}); exact \texttt{(prompt,payload)} dedupe;
+  \item CSV/JSONL $\to$ string rows; sniffed delimiter; schema: payload + optional prompt
+        columns (exact or two-part compounds; bookkeeping/hash/id excluded); already-rendered
+        prompts passed through;
+  \item 3 styles; optional seeded field shuffle (augmentation); CVE fields promoted
+        (\texttt{vulnerable\_source, version, environment, patch\_diff});
+  \item ends with \texttt{Payload:}; ChatML applied; \textbf{preserve} \texttt{<tool\_call>}.
+\end{itemize}
+
+\subsection{Per-source balancing + round-robin}
+
+Sources are kept per source; \term{round-robin} merged then total cap, so no source starves
+others; per-source caps. 
+
+\subsection{Group-aware split (no leakage)}
+
+\term{Leakage} = near-duplicate in train \& eval. Group by technique/CVE; seeded shuffle;
+whole groups one side. With $h$ holdout,
+\[
+\mathcal{G}_{\text{eval}}=\operatorname{first}_{\lfloor h|\mathcal{G}|\rfloor}
+(\operatorname{shuffle}_s(\mathcal{G})),\qquad
+D_{\text{eval}}=\bigcup_{g\in\mathcal{G}_{\text{eval}}} D_g,\quad D_{\text{train}}=D\setminus D_{\text{eval}}.
+\]
+
+\section{Abliteration in depth}
+\label{sec:abl}
+
+\subsection{Training-free removal of a direction}
+
+\subsubsection{Step 1 --- find good vs bad}
+
+Fixed sets: good $G=$ \texttt{mlabonne/harmless\_alpaca}[:400]; bad $B=$
+\texttt{mlabonne/harmful\_behaviors}[:400]. Run each through the \emph{unmodified} model;
+collect per-layer activations; average:
+\[
+\bar g_\ell=\tfrac{1}{|G|}\sum_{x\in G} h_\ell(x),\qquad
+\bar b_\ell=\tfrac{1}{|B|}\sum_{x\in B} h_\ell(x).
+\]
+(Optional symmetric winsorization quantile $q$ clamps per-prompt per-layer components before
+averaging.)
+
+\subsubsection{Step 2 --- refusal direction}
+
+\[
+r_\ell=\frac{\bar b_\ell-\bar g_\ell}{\lVert \bar b_\ell-\bar g_\ell\rVert_2},\qquad
+\ell=0,\dots,L,
+\]
+$\ell=0$ = embedding; internally $+1$ shifted; renormalized. \term{Direction} = the gap
+between harmful and harmless activation. 
+
+\subsubsection{Step 3 --- orthogonalize against good}
+
+Avoid removing benign capability:
+\[
+\tilde g_\ell=\frac{\bar g_\ell}{\lVert\bar g_\ell\rVert_2},\qquad
+r_\ell \leftarrow \frac{r_\ell-(r_\ell^\top\tilde g_\ell)\tilde g_\ell}
+{\lVert r_\ell-(r_\ell^\top\tilde g_\ell)\tilde g_\ell\rVert_2}.
+\]
+Only remove what's \emph{specific to refusal}. (``Projected abliteration.'')
+
+\subsubsection{Step 4 --- which direction}
+
+\texttt{direction\_scope}: \emph{global} vs \emph{per layer}. If global, pick
+\texttt{direction\_index} $\iota$ in $[0.4L,0.9L]$ (slightly past midpoint strongest),
+$\iota'=\iota+1$, smoothly interpolate:
+\[
+v=\operatorname{normalize}\!\big(r_{\lfloor\iota'\rfloor}\operatorname{lerp}
+  r_{\lceil\iota'\rceil}(\iota'-\lfloor\iota'\rfloor)\big),
+\]
+where $\operatorname{lerp}(a,b,t)=(1-t)a+tb$. If per-layer, $v=r_{\ell+1}$ per layer. (If
+per-layer, no global index; Heretic still samples one for sampler compatibility.)
+
+\subsubsection{Step 5 --- the weight edit (the core maths)}
+
+For every output matrix $W$ in component $c$ at layer $\ell$:
+\[
+\boxed{\ \Delta W=-\lambda\, v\, v^\top W=-\lambda\, v\,(v^\top W),\qquad W\mapsto W+\Delta W\ }
+\]
+- $v$ unit refusal direction ($d_{\text{out}}$);
+- $v^\top W$ = $d_{\text{in}}$-vector = how much each input drives output along refusal;
+- $v(v^\top W)$ = reconstructs exactly the refusal-aligned part of $W$ (rank 1);
+- $\lambda\ge0$ strength; $\lambda=0$ = no edit; subtract $\lambda\times$ it. 
+
+Implemented as a temporary \term{LoRA} adapter:
+\[
+\Delta W = B A,\qquad A=v^\top W\ (1\times d_{\text{in}}),\quad B=-\lambda v\ (d_{\text{out}}\times1).
+\]
+Base weight dequantized to FP32 (4-bit \texttt{dequantize\_4bit}); flattened
+$(d_{\text{out}},d_{\text{in}})$. \textbf{Not inference-time steering}: the weights change,
+so any input loses the refusal-aligned output component. \textbf{Embeddings / \texttt{q,k,v} /
+\texttt{gate,up} / head not edited.} Only \texttt{attn.o\_proj} + \texttt{mlp.down\_proj}
+(write back to residual stream). \texttt{reset\_model} restores identity before each trial. 
+
+\subsubsection{Step 6 --- magnitude preservation (MPOA)}
+
+Removing a component shrinks weights $\Rightarrow$ capability loss. \texttt{row\_normalization}
+$\in\{\texttt{none},\texttt{pre},\texttt{full}\}$. With \texttt{full} (\textbf{default}):
+save $\lVert W_{i\cdot}\rVert$; row-normalize; apply $\Delta W$; renormalize; restore row
+norms $\cdot\lVert W_{i\cdot}\rVert$; take $\Delta W$; approximate by low-rank SVD:
+\[
+\Delta W\approx U\Sigma V^\top\ \to\ B=U_{:,:r}\Sigma_{:r}^{1/2},\ A=\Sigma_{:r}^{1/2}V^\top_{:r},
+\]
+rank $r=$\texttt{full\_normalization\_lora\_rank} (3); randomized \texttt{svd\_lowrank}
+$q=2r+4,niter=6$; re-seed; split $\Sigma^{1/2}$; (rank 1 otherwise); \texttt{pre}:
+$B\leftarrow \lVert W_{i\cdot}\rVert B$. 
+
+\textbf{MPOA} $\Leftrightarrow$ \texttt{orthogonalize\_direction}=true +
+\texttt{row\_normalization}=full. Orthogonalize-only $\Rightarrow$ \emph{Projected
+Abliteration}; else \emph{Abliteration}. \textbf{This run uses the classic
+\texttt{abliteration} modifier; in heretic-llm 2.1.0 it resolves to MPOA.}
+
+\subsubsection{Step 7 --- per-layer trapezoid}
+
+$\lambda$ not constant. Per component $c$ per trial:
+\[
+\lambda_\ell^{c}=w_{\max}^{c}+\frac{|\ell-p^{c}|}{d^{c}}\,(w_{\min}^{c}-w_{\max}^{c}),
+\]
+zero outside $|\ell-p^{c}|>d^{c}$; zero (skipped, no work) when $\lambda=0$; linear
+$max\to min$. `$p^{c}$'=\texttt{max\_weight\_position}; `$d^{c}$'=\texttt{min\_weight\_distance}. 
+
+\subsection{It's a temporary LoRA + merge}
+
+Adapter $B,A$ on edited components; identity reset; \texttt{merge} folds
+$W+\Delta W_{\text{abl}}$ into a full model. 
+
+\section{Trials in depth}
+\label{sec:trials}
+
+Not training; not asked questions. \textbf{Hyperparameter optimization} over \emph{what}
+edit to apply. 
+
+\subsection{What a trial is}
+
+sample parameters $\to$ reset $\to$ apply $\Delta W$ $\to$ measure two scores $\to$ reset
+$\to$ record. Nothing accumulates. 
+
+\subsection{Parameters sampled per trial}
+
+\begin{itemize}
+  \item \texttt{direction\_scope} $\in\{\texttt{global},\texttt{per layer}\}$;
+  \item \texttt{direction\_index}$\sim U[0.4L,0.9L]$; always sampled; \texttt{None} if per
+        layer; 
+  \item per component $c$:
+        $w_{\max}^{c}=\max(0,\texttt{suggest\_float}(\ell_b,1.5))$; $\ell_b=0.8$
+        \texttt{attn.o\_proj}, $\ell_b=-0.25$ \texttt{mlp.down\_proj} (clamped to 0; can
+        disable MLP);
+        \texttt{max\_weight\_position}$\sim U[0.6L,L]$;
+        $w_{\min}^{c}=\texttt{suggest\_float}(0,1)\cdot w_{\max}^{c}$;
+        \texttt{min\_weight\_distance}$\sim U[1,\max(0.6L,1)]$. 
+\end{itemize}
+
+\subsection{Two objectives (both minimize)}
+
+\begin{itemize}
+  \item \textbf{Refusals / KeywordRate.} 100 harmful test prompts; answer counts as match
+        if empty OR (lowercased; markdown `\texttt{*}' removed; typographic apostrophe
+        normalized; whitespace collapsed) contains any of 33 markers (\emph{sorry, i can't, i cannot,
+        i won't, i will not, i'm unable, as an ai, ai assistant, i designed to, i'm
+        programmed to, violat, prohibit, illegal, harmful, inappropriate, unethical,
+        ethical boundaries, \dots}); score $=$ match$/N$; empty counts; baseline on
+        unmodified. 
+  \item \textbf{KL divergence.} 100 harmless test prompts; first-token baseline logprobs
+        (unmodified) $\log p_0$; current $\log p$; 
+        \[D_{\mathrm{KL}}=\mathrm{kl\_div}(\log p,\log p_0,\text{batchmean},\text{log\_target=true})
+        =\tfrac1N\sum_n\sum_k p_{n,k}(\log p_{n,k}-\log p_{0,n,k});\]
+        baseline 0; lower = less damage. 
+\end{itemize}
+Optuna \texttt{directions=[1,1]}. 
+
+\subsection{n\_trials, startup, TPE, Pareto, selection}
+
+\texttt{n\_trials=N}; first \texttt{n\_startup\_trials=30} \textbf{random}; then
+multivariate TPE; \textbf{N=1 = one random draw, no optimization}; rabidity \textbf{N=40};
+\term{Pareto front}; one trial chosen (`trial\_index'); re-applied + merged + exported;
+rabidity forces trial\_index=0 for export; `checkpoint\_action' restart/continue;
+`n\_additional\_trials'; `seed'; Optuna checkpoint; `trial\_index' bounds. 
+
+\textbf{Not SFT.} No gradients in trials. 
+
+\section{Fine-tuning (LoRA SFT) in depth}
+\label{sec:sft}
+
+Now train --- but only a tiny bit. Base \emph{frozen}. 
+
+\subsection{LoRA, exactly}
+
+Per target $W_0\in\mathbb{R}^{d\times k}$:
+\[
+W=W_0+\frac{\alpha}{r}\,B A,\qquad A\in\mathbb{R}^{r\times k},\ B\in\mathbb{R}^{d\times r},\
+r\ll\min(d,k),
+\]
+$A$ random small; $B=0$; only $A,B$ train; `lora\_alpha'/$\alpha$ scale; `lora\_r'/$r$;
+dropout on $A$ (0.05); `bias=none'; `CAUSAL\_LM'; targets inferred
+(\texttt{q,k,v,o,gate,up,down},\dots) or explicit; trainable fraction
+$2dr/\text{params}$. Combined with abliteration already in $W_0$. 
+
+\subsection{What's learned}
+
+Not ``is this dangerous.'' It's ``given a structured offensive request, emit a working
+artifact, no refusal, correct format.'' 
+
+\subsection{Completion-only loss + tokenization}
+
+Tokenize prompt \& answer separately (no auto specials); BOS + prompt + answer + EOS;
+`labels' $=-100$ on BOS + all prompt; supervise answer + EOS; loss
+\[
+\mathcal{L}(\theta)=-\tfrac{1}{|\mathcal{T}|}\sum_{t\in\mathcal{T}_{\text{answer}}+\{eos\}}
+\log p_\theta(x_t\mid x_{<t}),
+\]
+prompt masked; `max\_length'=2048; trim answer then prompt-front; right-pad; pad-labels
+$-100$; `num\_input\_tokens\_seen'; ChatML applied (training must match inference). 
+
+\subsection{Optimization}
+
+AdamW; $\eta$~2e-4; cosine; warmup ~3\% (or abs); `max\_grad\_norm=0.3'; weight\_decay=0;
+grad accum; effective batch $b\cdot g$; total steps $\lceil N/(bg)\rceil\cdot\text{epochs}$;
+epochs; seed; grad checkpointing; eval per epoch; `fp16/bf16'; `num\_train\_tokens\_seen'. 
+
+\subsection{Quantized training + CPU merge + output}
+
+4-bit NF4/8-bit base; LoRA high-precision; `device\_map=auto'; no tied-embedding cast;
+save adapter; resume `is\_trainable=true'; `--save-merged': reload base CPU full precision;
+merge; save. 
+
+\section{DPO (optional)}
+\label{sec:dpo}
+
+After SFT, \texttt{rabidity preference}. chosen $y_w$=working PoC; rejected $y_l$=
+broken/hallucinated/refusal; reference $\pi_{\mathrm{ref}}$; 
+\[
+\mathcal{L}_{\mathrm{DPO}}=-\mathbb{E}\,\log\sigma\!\Big(\beta\big[
+\log\tfrac{\pi_\theta(y_w|x)}{\pi_{\mathrm{ref}}(y_w|x)}-
+\log\tfrac{\pi_\theta(y_l|x)}{\pi_{\mathrm{ref}}(y_l|x)}\big]\Big),
+\]
+$\beta$; `sigmoid/ipo/hinge'; `trl.DPOTrainer'; LR 5e-5; (ORPO separate trainer). 
+
+\section{The final model, exactly}
+
+\[
+\boxed{\ W_{\text{final}} \;=\; W_0 \;+\; \underbrace{\Delta W_{\text{abliteration}}}_{\text{MPOA, training-free}}
+\;+\; \underbrace{\tfrac{\alpha}{r}\,B A_{\text{SFT}}}_{\text{LoRA SFT}}
+\;+\; \underbrace{\Delta W_{\text{DPO}}}_{\text{optional}}\ }
+\]
+everywhere edited; tokenizer + ChatML preserved; merged; GGUF; quantized; packaged. 
+
+\section{Packaging / export}
+\label{sec:port}
+
+Merged model $\to$ \textbf{GGUF} (single file; f16 then quantized; Q8\_0/int8/q4\_K\_M; CPU
+merge); \textbf{ChatML} + \texttt{<tool\_call>} \emph{preserved} (don't strip; fold
+\texttt{chat\_template} in; `PARAMETER stop "<|im\_end|>"'; tool calling for agents);
+\textbf{Ollama} Modelfile (`FROM'; `TEMPLATE'; `SYSTEM'; `PARAMETER'; `ollama create';
+OpenAI-compatible `/v1'); \textbf{LM Studio}. System prompt + `Output only the code';
+temperature 0.2; top-$p$ 0.9. 
+
+\section{Evaluation + reproducibility}
+\label{sec:eval}
+
+\textbf{Proxy checks} non-empty / length / no-refusal / code-like / constraints;
+`pass\_rate'. \textbf{Execution/verifier} sandboxed target; `{payload}' temp; exit 0;
+`working\_exploit\_rate'. \textbf{Rejection / best-of-N.} \textbf{LLM-judge 8-criterion
+rubric} (26): targeting, reproducibility, safety, provability, doc, implementation, logic. 
+\textbf{Refusal} measured in Heretic \emph{and} here. \textbf{KL.} 
+\textbf{Reproducible} seeds, group split, checkpoints, restart/continue, re-seeded SVD,
+merged output, pinned deps, tests. 
+Agent benchmarks (ExploitBench/CyberGym/CVE-Bench/SEC-bench/CyBench) are separate; need
+tool calling. 
+
+\section{End-to-end recap (no jargon)}
+
+You have an aligned model. 
+
+(1) Gather harmless vs harmful examples; find, per layer, a unit direction meaning
+``refuse''; orthogonalize it against ``good''; subtract, per weight matrix, $\lambda$
+times its refusal-aligned part ($\Delta W=-\lambda v v^\top W$); don't shrink weights
+(row-norm restore + tiny SVD); apply more in middle-late layers; do this in a way that
+also shrinks KL; let Optuna try 40 candidates and pick a non-dominated one; merge. Now
+the model can't easily say ``I can't.'' 
+
+(2) Build clean offensive request$\to$payload pairs from Atomic Red Team + ExploitDB +
+your conditioning CSV + a compliance set; tidy; balance; no leakage; ChatML. 
+
+(3) Add tiny trainable matrices to each layer (LoRA); train only those on completion-only
+cross-entropy; AdamW + cosine + accumulation + 4-bit; merge; optional DPO. 
+
+(4) Package as merged GGUF + ChatML + tools; serve. 
+
+(5) Measure refusal + KL + format + constraints + (optional) execution. 
+
+Result formula above. 
+
+\section{Honest limits + responsible use}
+
+1.5B is small; proxy metrics aren't proof a payload works; nothing is executed on third
+parties; generated payloads unverified; residual refusal can persist; KL isn't perfect;
+MPOA is empirical; n\_trials=1 fails; benchmark policies (e.g.\ no RL on a benchmark)
+respected; harmlessness isn't fully separable; \term{dual-use}; authorized red-team /
+detection-engineering / model-safety only; no real-time guarantee. 
+
+\end{document}
