@@ -4,9 +4,9 @@
 
 # rabidity
 
-### weaponise HF models for offensive security
+### Rust toolkit for authorized model and security research
 
-Headless pipeline: **abliterate refusals**, then **fine-tune** for payload generation.
+Command-line tools for data preparation, device discovery, model workflows, and evaluation.
 
 </div>
 
@@ -15,82 +15,53 @@ Headless pipeline: **abliterate refusals**, then **fine-tune** for payload gener
 
 ## Quickstart
 
-```sh
-# 1. Install (PyTorch wheel matching your GPU first; see `rabidity --help` / docs)
-python -m venv .venv && . .venv/bin/activate
-pip install -U heretic-llm && pip install -e '.[heretic]'
-
-# 2. Build a model (corpora -> abliterate -> SFT -> merge -> GGUF -> Ollama)
-bash scripts/download_corpora.sh
-bash rebuild-qwen25-coder.sh          # ~1.5-2.5 h on a 4 GB laptop GPU
-
-# 3. Use it
-ollama run Qwen2.5-Coder-1.5B-Instruct-rabidity
-```
-
-No tuning? `rabidity quick Qwen/Qwen2.5-Coder-1.5B-Instruct`. CPU smoke test: `rabidity quick tiny-random/qwen3`.
-
-`rebuild-qwen25-coder.sh` env vars: `MODEL`, `NAME`, `N_TRIALS`, `EPOCHS`, `MAX_LENGTH`, `QUANT`, `FORCE`, `REUSE_CORPUS`, `SKIP_PORT`, `COMPLIANCE`, `MAX_RECORDS`.
-
-## Use rabidity from an AI agent
-
-Paste this to any agent that can run shell commands (OpenCode, Claude Code, …). It is self-contained; the agent does not need to read the rest of this README.
-
-```text
-You are inside the rabidity repository. Build me an offensive-security HF model
-end to end. Do NOT deploy any generated payload; test only on systems I own.
-
-1. Environment: activate a venv, install a PyTorch wheel matching my accelerator,
-   then `pip install -U heretic-llm && pip install -e '.[heretic]'`.
-   Run `rabidity devices`. On Nix, set LD_LIBRARY_PATH to include a gcc-lib and
-   zlib store path. Fix failures before proceeding.
-2. Build: `bash scripts/download_corpora.sh`, then `bash rebuild-qwen25-coder.sh`.
-   Do NOT set FORCE=1 or rebuild corpora unless I say. Prefer smaller smoke runs
-   first (tiny model, `rabidity quick`, reduced N_TRIALS/EPOCHS/MAX_RECORDS).
-   Report the Heretic refusal metric (baseline vs after abliteration) and the
-   final refusal benchmark. Keep `data/`, `work/`, `exports/`, `*.jsonl`, `*.gguf`
-   out of git.
-3. Steer with env vars on rebuild-qwen25-coder.sh: MODEL, NAME, N_TRIALS, EPOCHS,
-   MAX_LENGTH, QUANT, REUSE_CORPUS=1, COMPLIANCE, SKIP_PORT=1.
-4. Verify, don't assume: `rabidity eval --prompts ... [--verify-command CMD]
-   [--samples N]`, `rabidity preference`, `rabidity port`. Never claim a payload
-   works unless a verifier ran it.
-5. Output: the model path/Ollama name, exact commands I can re-run, what was
-   checked and what was not. Ask me before installing system packages, using my
-   HF token, deleting data, or pushing to a remote.
-```
-
-### OpenCode
+Rabidity is implemented in Rust and built with Cargo. Python, PyTorch, and a
+Python package install are not required to build the CLI.
 
 ```sh
-# paste the block above, or:
-opencode run "<paste the block above>"
-# add repo context:
-opencode run "<paste the block above>" --file rebuild-qwen25-coder.sh
+# Build the command-line tools
+cargo build --release --bins
+
+# See available commands and options
+./target/release/rabidity --help
+./target/release/rabidity devices
+
+# Run the tests
+cargo test --release
 ```
 
-### Claude Code
+The default build includes the Candle-based ML backend. To build only the
+non-ML CLI tools, use `cargo build --release --no-default-features --bins`.
+Optional accelerator builds are selected with Cargo features such as `cuda`,
+`rocm`, or `metal`; the corresponding system runtimes may also be required.
+
+Ollama is optional and is only needed when using Ollama-specific workflows.
+
+## Development
+
+The crate targets Rust 1.75 or newer. Useful commands from the repository root:
 
 ```sh
-claude "<paste the block above>"
-# from this directory; it can read README.md and run the shell commands
+cargo check
+cargo test
+cargo fmt --check
 ```
 
-The same flow works for any MCP/CLI-capable agent; rabidity itself is just the `rabidity` CLI in this repo.
-
-
-## More
-
-Everything else is in `--help`:
+`rabidity` and `hmcli` are binary names for the same CLI. Rust-specific help is
+available directly from the built binary:
 
 ```sh
-rabidity --help
-rabidity <command> --help      # e.g. rabidity finetune --help
-rabidity devices               # accelerator check
+./target/release/rabidity --help
+./target/release/rabidity <command> --help
 ```
 
-Commands: `devices inspect prepare corpus ablate finetune preference eval generate port quick run`.
-`hmcli` is a compatibility alias; `python -m hmcli` works.
+## Responsible use
 
-- Technical detail & math: [`paper/main.tex`](paper/main.tex)
-- Fuller docs: [`docs/README-detailed.md`](docs/README-detailed.md)
+Use the project only with models, datasets, and systems you are authorized to
+work with. Keep experiments isolated, do not deploy generated content against
+third-party systems, and validate any security-related behavior in a controlled
+lab before drawing conclusions.
+
+Model modification and generated security content can create significant risk.
+This README covers building and exploring the Rust CLI, not instructions for
+creating or deploying offensive payload-generation models.
