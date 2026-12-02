@@ -17,6 +17,8 @@ use crate::evaluate::EvaluationOptions;
 use crate::train::{PreferenceOptions, TrainingOptions};
 
 #[cfg(feature = "ml")]
+pub mod abliterate;
+#[cfg(feature = "ml")]
 pub mod backend;
 #[cfg(feature = "ml")]
 mod engine;
@@ -26,6 +28,9 @@ pub mod model;
 mod tokenizer;
 #[cfg(feature = "ml")]
 mod trainer;
+
+#[cfg(feature = "ml")]
+pub use abliterate::{run as native_ablate, NativeAblationOptions};
 
 #[cfg(feature = "ml")]
 pub use engine::generate_completions;

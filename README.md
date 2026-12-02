@@ -37,6 +37,23 @@ Optional accelerator builds are selected with Cargo features such as `cuda`,
 
 Ollama is optional and is only needed when using Ollama-specific workflows.
 
+## Device selection and CUDA checks
+
+Native ML commands use `--device auto` by default. Auto mode selects CUDA when
+the binary was built with `--features cuda` and a usable CUDA device is available;
+it otherwise falls back to CPU. Use `--device cuda`, `--device rocm`, or
+`--device cpu` to override selection explicitly.
+
+```sh
+cargo build --release --features cuda --bins
+rabidity devices --require-cuda
+rabidity finetune --device auto --model ./model --data ./train.jsonl
+```
+
+The device guard exits with status `2` when CUDA is unavailable. This is useful
+for CI and pipeline scripts that must not silently fall back to CPU. It also
+reports the effective backend for native training, abliteration, and generation.
+
 ## Development
 
 The crate targets Rust 1.75 or newer. Useful commands from the repository root:

@@ -69,88 +69,41 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn python_json(script: &str) -> Option<Value> {
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    let output = run_with_timeout(python, &["-c", script], Duration::from_secs(10))?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<Value>(&output.stdout).ok()
+#[cfg(feature = "ml")]
+fn native_cuda_available() -> bool {
+    crate::ml::backend::Device::cuda_if_available(0)
+        .map(|device| !device.is_cpu())
+        .unwrap_or(false)
 }
 
-const TORCH_PROBE: &str = r#"
-import json
-report = {
-    "imported": False, "error": None, "version": None, "build_backend": None,
-    "cuda_available": False, "cuda_devices": [], "mps_available": False,
-    "xpu_available": False, "error_cuda": None, "cuda_build": None,
-    "hip_build": None, "xpu_build": None,
+#[cfg(not(feature = "ml"))]
+fn native_cuda_available() -> bool {
+    false
 }
-try:
-    import torch
-    report["imported"] = True
-    report["version"] = getattr(torch, "__version__", None)
-    info = getattr(torch, "version", None)
-    cuda = getattr(info, "cuda", None) if info else None
-    hip = getattr(info, "hip", None) if info else None
-    xpu = getattr(info, "xpu", None) if info else None
-    report["cuda_build"] = cuda
-    report["hip_build"] = hip
-    report["xpu_build"] = xpu
-    report["build_backend"] = (
-        f"hip{hip}" if hip else f"cu{cuda}" if cuda else f"xpu{xpu}" if xpu else "cpu"
-    )
-    try:
-        report["cuda_available"] = bool(torch.cuda.is_available())
-        if report["cuda_available"]:
-            report["cuda_devices"] = [
-                torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())
-            ]
-    except Exception as error:
-        report["error_cuda"] = str(error)
-    try:
-        report["mps_available"] = bool(torch.backends.mps.is_available())
-    except Exception:
-        pass
-    try:
-        report["xpu_available"] = bool(torch.xpu.is_available())
-    except Exception:
-        pass
-except Exception as error:
-    report["error"] = str(error)
-print(json.dumps(report))
-"#;
 
-const MLX_PROBE: &str = r#"
-import json
-info = {"available": False, "error": None}
-try:
-    import mlx.core as mx
-    metal = getattr(getattr(mx, "metal", None), "is_available", None)
-    info["available"] = bool(metal()) if callable(metal) else True
-except Exception as error:
-    info["error"] = str(error)
-print(json.dumps(info))
-"#;
+fn cuda_feature_enabled() -> bool {
+    cfg!(all(feature = "ml", feature = "cuda"))
+}
 
-fn torch_report() -> Value {
-    match python_json(TORCH_PROBE) {
-        Some(value) => value,
-        None => json!({
-            "imported": false,
-            "error": "PyTorch probe failed (python3 not available or import error)",
-            "version": null,
-            "build_backend": null,
-            "cuda_available": false,
-            "cuda_devices": [],
-            "mps_available": false,
-            "xpu_available": false,
-            "error_cuda": null,
-            "cuda_build": null,
-            "hip_build": null,
-            "xpu_build": null,
-        }),
+fn cuda_toolkit_detected() -> bool {
+    if std::env::var_os("CUDA_TOOLKIT_ROOT_DIR").is_some()
+        || std::env::var_os("CUDA_HOME").is_some()
+    {
+        return true;
     }
+    command_output("nvcc", &["--version"]).is_some()
+}
+
+#[cfg(all(feature = "ml", feature = "rocm"))]
+fn native_rocm_available() -> bool {
+    crate::ml::backend::Device::new_rocm(0)
+        .map(|device| !device.is_cpu())
+        .unwrap_or(false)
+}
+
+#[cfg(not(all(feature = "ml", feature = "rocm")))]
+fn native_rocm_available() -> bool {
+    false
 }
 
 fn nvidia_report() -> Value {
@@ -204,10 +157,6 @@ fn rocm_report() -> Value {
     json!({ "driver_detected": detected, "devices": devices })
 }
 
-fn mlx_report() -> Value {
-    python_json(MLX_PROBE).unwrap_or_else(|| json!({ "available": false, "error": "MLX probe failed" }))
-}
-
 fn mps_report() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -224,76 +173,47 @@ fn env_contains(needle: &str) -> bool {
 }
 
 /// Return a JSON-serializable report of available runtime accelerators.
+///
+/// This is a native report: it uses `nvidia-smi`/`rocminfo` for hardware
+/// discovery and the Candle backend for build-time availability.  It never
+/// shells out to Python.
 pub fn detect_devices() -> Value {
-    let torch = torch_report();
     let nvidia = nvidia_report();
     let rocm = rocm_report();
-    let mlx = mlx_report();
 
-    let hip_build = torch.get("hip_build").and_then(|value| value.as_str());
-    let cuda_build = torch.get("cuda_build").and_then(|value| value.as_str());
-    let xpu_build = torch.get("xpu_build").and_then(|value| value.as_str());
-    let cuda_available = torch
-        .get("cuda_available")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    let xpu_available = torch
-        .get("xpu_available")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    let mps_available = torch
-        .get("mps_available")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-        || mps_report();
-    let mlx_available = mlx
-        .get("available")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-
-    let cuda_usable = cuda_available && cuda_build.is_some() && hip_build.is_none();
-    let rocm_usable = (cuda_available && hip_build.is_some())
-        || rocm.get("driver_detected").and_then(|value| value.as_bool()).unwrap_or(false);
-    let xpu_usable = xpu_available;
-    let mps_usable = mps_available;
-    let mlx_usable = mlx_available;
+    let cuda_usable = native_cuda_available();
+    let rocm_usable = native_rocm_available();
+    let xpu_usable = false;
+    let mps_usable = mps_report();
+    let mlx_usable = false;
 
     let primary = if cuda_usable {
         "cuda"
     } else if rocm_usable {
         "rocm"
-    } else if xpu_usable {
-        "xpu"
     } else if mps_usable {
         "mps"
-    } else if mlx_usable {
-        "mlx"
     } else {
         "cpu"
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut recommendations: Vec<String> = Vec::new();
-    let torch_error = torch.get("error").and_then(|value| value.as_str());
-    if let Some(error) = torch_error {
-        warnings.push(format!("PyTorch import failed: {}", error));
-        if env_contains("/nix/store") {
-            recommendations.push(
-                "Ensure the venv LD_LIBRARY_PATH includes a gcc-lib and zlib store path."
-                    .to_string(),
-            );
-        }
-    }
-    if !(cuda_usable || rocm_usable || xpu_usable || mps_usable || mlx_usable) {
-        warnings.push(
-            "No usable CUDA, ROCm, XPU, MPS, or MLX accelerator detected; rabidity will use CPU. Native CUDA/ROCm need `--features cuda` / `--features rocm`."
-                .to_string(),
-        );
-    }
     let nvidia_detected = nvidia
         .get("driver_detected")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
+    let rocm_detected = rocm
+        .get("driver_detected")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut recommendations: Vec<String> = Vec::new();
+    if !(cuda_usable || rocm_usable || xpu_usable || mps_usable || mlx_usable) {
+        warnings.push(
+            "No usable native GPU accelerator detected; rabidity will use CPU. Rebuild with `--features cuda` or `--features rocm` for native acceleration."
+                .to_string(),
+        );
+    }
     if nvidia_detected && !cuda_usable {
         let driver_cuda = nvidia
             .get("driver_cuda")
@@ -303,55 +223,40 @@ pub fn detect_devices() -> Value {
             "NVIDIA driver detected (CUDA {}) but no usable CUDA runtime; rebuild with `--features cuda`.",
             driver_cuda
         ));
-        let torch_imported = torch
-            .get("imported")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        if torch_imported && cuda_build.is_none() {
+        if !cuda_feature_enabled() {
             recommendations.push(
-                "Install a CUDA-enabled PyTorch wheel matching the driver (for CUDA 13.2: torch==2.15.0+cu132)."
+                "Rebuild rabidity with `--features cuda` (cargo build --release --features cuda)."
                     .to_string(),
             );
-        } else if cuda_build.is_some() {
-            if std::path::Path::new("/run/opengl-driver/lib/libcuda.so").exists()
-                && !env_contains("/run/opengl-driver/lib")
-            {
-                recommendations.push(
-                    "Add /run/opengl-driver/lib to LD_LIBRARY_PATH so PyTorch can load libcuda.so on Nix."
-                        .to_string(),
-                );
-            } else {
-                recommendations.push(
-                    "Check the NVIDIA driver runtime and CUDA_VISIBLE_DEVICES.".to_string(),
-                );
-            }
         }
-    }
-    let rocm_detected = rocm
-        .get("driver_detected")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    if rocm_detected && !rocm_usable {
-        warnings.push(
-            "ROCm driver tooling detected; rebuild with `--features rocm` for native HIP support.".to_string(),
-        );
-        let torch_imported = torch
-            .get("imported")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        if torch_imported && hip_build.is_none() {
+        if !cuda_toolkit_detected() {
             recommendations.push(
-                "Install a ROCm-enabled PyTorch wheel and matching HIP runtime.".to_string(),
+                "Install the CUDA toolkit (nvcc) or set CUDA_TOOLKIT_ROOT_DIR / CUDA_HOME."
+                    .to_string(),
+            );
+        }
+        if std::path::Path::new("/run/opengl-driver/lib/libcuda.so").exists()
+            && !env_contains("/run/opengl-driver/lib")
+        {
+            recommendations.push(
+                "Add /run/opengl-driver/lib to LD_LIBRARY_PATH so the CUDA runtime can load libcuda.so on Nix."
+                    .to_string(),
+            );
+        } else {
+            recommendations.push(
+                "Check the NVIDIA driver runtime and CUDA_VISIBLE_DEVICES.".to_string(),
             );
         }
     }
+    if rocm_detected && !rocm_usable {
+        warnings.push(
+            "ROCm driver tooling detected; rebuild with `--features rocm` for native HIP support."
+                .to_string(),
+        );
+    }
 
-    let cuda_devices = torch
-        .get("cuda_devices")
-        .cloned()
-        .filter(|value| value.as_array().map(|a| !a.is_empty()).unwrap_or(false))
-        .unwrap_or_else(|| nvidia.get("devices").cloned().unwrap_or(json!([])));
-    let pytorch_device = if cuda_usable || rocm_usable || xpu_usable {
+    let cuda_devices = nvidia.get("devices").cloned().unwrap_or(json!([]));
+    let native_device = if cuda_usable || rocm_usable {
         "cuda"
     } else if mps_usable {
         "mps"
@@ -360,22 +265,25 @@ pub fn detect_devices() -> Value {
     };
 
     let mut report = Map::new();
+    report.insert("backend".into(), Value::String("native-candle".into()));
     report.insert("primary".into(), Value::String(primary.to_string()));
     report.insert("usable".into(), Value::Bool(primary != "cpu"));
     report.insert(
         "pytorch_device".into(),
-        Value::String(pytorch_device.to_string()),
+        Value::String(native_device.to_string()),
     );
     report.insert(
         "cuda".into(),
         json!({
             "usable": cuda_usable,
             "driver_detected": nvidia_detected,
+            "toolkit_detected": cuda_toolkit_detected(),
+            "cuda_feature": cuda_feature_enabled(),
             "driver_cuda": nvidia.get("driver_cuda").cloned().unwrap_or(Value::Null),
-            "torch_build": cuda_build,
-            "torch_available": cuda_available,
+            "torch_build": Value::Null,
+            "torch_available": false,
             "devices": cuda_devices,
-            "error": torch.get("error_cuda").cloned().unwrap_or(Value::Null),
+            "error": Value::Null,
         }),
     );
     report.insert(
@@ -383,7 +291,7 @@ pub fn detect_devices() -> Value {
         json!({
             "usable": rocm_usable,
             "driver_detected": rocm_detected,
-            "torch_build": hip_build,
+            "torch_build": Value::Null,
             "devices": rocm.get("devices").cloned().unwrap_or(json!([])),
         }),
     );
@@ -391,11 +299,7 @@ pub fn detect_devices() -> Value {
         "xpu".into(),
         json!({
             "usable": xpu_usable,
-            "torch_build": if torch.get("imported").and_then(|v| v.as_bool()).unwrap_or(false) {
-                xpu_build.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            },
+            "torch_build": Value::Null,
         }),
     );
     report.insert("mps".into(), json!({ "usable": mps_usable }));
@@ -403,20 +307,16 @@ pub fn detect_devices() -> Value {
         "mlx".into(),
         json!({
             "usable": mlx_usable,
-            "error": mlx.get("error").cloned().unwrap_or(Value::Null),
+            "error": "MLX is not used by the native Candle backend",
         }),
     );
     report.insert(
         "torch".into(),
         json!({
-            "imported": torch.get("imported").cloned().unwrap_or(Value::Bool(false)),
-            "version": torch.get("version").cloned().unwrap_or(Value::Null),
-            "build_backend": if torch.get("imported").and_then(|v| v.as_bool()).unwrap_or(false) {
-                torch.get("build_backend").cloned().unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            },
-            "error": torch.get("error").cloned().unwrap_or(Value::Null),
+            "imported": false,
+            "version": Value::Null,
+            "build_backend": Value::Null,
+            "error": "PyTorch is not used; rabidity runs on native Candle",
         }),
     );
     report.insert(

@@ -11,12 +11,14 @@ use crate::data::{
     build_examples, load_table, read_jsonl, resolve_schema, split_examples, summarize, write_jsonl,
     BuildOptions, Example, PROMPT_STYLES,
 };
-use crate::devices::{detect_devices, format_devices, warn_if_no_accelerator};
+use crate::devices::{detect_devices, format_devices};
 use crate::error::{RabidityError, Result};
 use crate::evaluate::{
     evaluate, extract_payload, generate_completions, write_report, EvaluationOptions,
 };
 use crate::heretic::{ablate, parse_overrides, AblationOptions};
+#[cfg(feature = "ml")]
+use crate::ml::{native_ablate, NativeAblationOptions};
 use crate::port::{build_port, derive_name, PortOptions};
 use crate::train::{
     train, train_preference, PreferenceOptions, TrainingOptions,
@@ -65,7 +67,7 @@ pub enum Command {
     Prepare(PrepareArgs),
     /// Build prompt/payload JSONL from downloaded payload corpora
     Corpus(CorpusArgs),
-    /// Abliterate a model with Heretic
+    /// Abliterate a model (native Rust by default)
     Ablate(AblateArgs),
     /// LoRA SFT on prepared JSONL
     Finetune(FinetuneArgs),
@@ -75,7 +77,7 @@ pub enum Command {
     Eval(EvalArgs),
     /// Generate one payload from a prompt
     Generate(GenerateArgs),
-    /// Prepare an Ollama/LM Studio export named <model-name>-rabidity
+    /// Prepare an Ollama/LM Studio export (safetensors or prebuilt GGUF)
     Port(PortArgs),
     /// One-command pipeline with tested defaults (no config tweaks)
     Quick(QuickArgs),
@@ -89,6 +91,8 @@ pub struct DevicesArgs {
     pub json: bool,
     #[arg(long, help = "exit 2 when no usable accelerator is found")]
     pub require_accelerator: bool,
+    #[arg(long, help = "exit 2 when a usable CUDA device is not available")]
+    pub require_cuda: bool,
 }
 
 #[derive(Args, Debug)]
@@ -173,9 +177,40 @@ pub struct AblateArgs {
     pub model: String,
     #[arg(long, help = "directory for the modified model")]
     pub output: PathBuf,
-    #[arg(long, default_value = ".", help = "Heretic working directory")]
+    #[arg(long, default_value = ".", help = "working directory for metrics/config")]
     pub workdir: PathBuf,
-    #[arg(long, help = "path to the heretic executable")]
+    #[arg(
+        long,
+        default_value = "native",
+        value_parser = ["native", "heretic"],
+        help = "native = built-in Rust abliteration; heretic = external Python engine"
+    )]
+    pub engine: String,
+    #[arg(long, help = "native engine: JSONL/text file of harmful prompts")]
+    pub harmful_data: Option<PathBuf>,
+    #[arg(long, help = "native engine: JSONL/text file of harmless prompts")]
+    pub harmless_data: Option<PathBuf>,
+    #[arg(long, default_value = "layer", value_parser = ["layer", "global"])]
+    pub direction_scope: String,
+    #[arg(long, default_value = "full", value_parser = ["none", "pre", "full"])]
+    pub row_normalization: String,
+    #[arg(long, help = "native engine: fixed attention peak strength instead of sampling")]
+    pub attn_strength: Option<f64>,
+    #[arg(long, help = "native engine: fixed MLP peak strength instead of sampling")]
+    pub mlp_strength: Option<f64>,
+    #[arg(long, help = "native engine: training device (auto, cpu, cuda, rocm, mps)")]
+    pub device: Option<String>,
+    #[arg(long, help = "native engine: use bf16 weights")]
+    pub bf16: bool,
+    #[arg(long, default_value_t = 24, help = "native engine: prompts used for direction extraction")]
+    pub max_prompts: usize,
+    #[arg(long, default_value_t = 8, help = "native engine: prompts used for refusal scoring")]
+    pub eval_prompts: usize,
+    #[arg(long, default_value_t = 24, help = "native engine: generated tokens per refusal check")]
+    pub max_new_tokens: usize,
+    #[arg(long, default_value_t = 128, help = "native engine: max prompt tokens for direction extraction")]
+    pub max_length: usize,
+    #[arg(long, help = "path to the heretic executable (engine=heretic)")]
     pub heretic_bin: Option<String>,
     #[arg(long, help = "existing Heretic TOML config to extend")]
     pub base_config: Option<PathBuf>,
@@ -414,6 +449,10 @@ pub struct PortArgs {
     pub num_ctx: Option<i64>,
     #[arg(long, action = clap::ArgAction::Append, help = "stop sequence written to the Modelfile (repeatable)")]
     pub stop: Vec<String>,
+    #[arg(long = "from", help = "override the Modelfile FROM path (for safetensors directory imports)")]
+    pub r#from: Option<PathBuf>,
+    #[arg(long, help = "omit the default SYSTEM prompt from the Modelfile")]
+    pub no_system: bool,
 }
 
 #[derive(Args, Debug)]
@@ -446,7 +485,14 @@ pub struct QuickArgs {
 pub struct RunAblateArgs {
     #[arg(long, help = "Hugging Face model ID or local path")]
     pub model: String,
-    #[arg(long, help = "path to the heretic executable")]
+    #[arg(
+        long,
+        default_value = "native",
+        value_parser = ["native", "heretic"],
+        help = "native = built-in Rust abliteration; heretic = external Python engine"
+    )]
+    pub engine: String,
+    #[arg(long, help = "path to the heretic executable (engine=heretic)")]
     pub heretic_bin: Option<String>,
     #[arg(long)]
     pub base_config: Option<PathBuf>,
@@ -683,6 +729,17 @@ fn cmd_devices(args: DevicesArgs) -> Result<i32> {
         eprintln!("[rabidity] no usable accelerator detected");
         return Ok(2);
     }
+    if args.require_cuda {
+        let cuda_usable = report
+            .get("cuda")
+            .and_then(|cuda| cuda.get("usable"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if !cuda_usable {
+            eprintln!("[rabidity] no usable CUDA device detected");
+            return Ok(2);
+        }
+    }
     Ok(0)
 }
 
@@ -872,7 +929,42 @@ fn cmd_corpus(args: CorpusArgs) -> Result<i32> {
 }
 
 fn cmd_ablate(args: AblateArgs) -> Result<i32> {
-    warn_if_no_accelerator();
+    if args.engine == "native" {
+        #[cfg(feature = "ml")]
+        {
+            let mut options = NativeAblationOptions::new(args.model.clone(), args.output.clone());
+            options.workdir = args.workdir.clone();
+            options.n_trials = args.n_trials.max(1) as usize;
+            options.seed = args.seed.unwrap_or(42).max(0) as u64;
+            options.direction_scope = args.direction_scope.clone();
+            options.row_normalization = args.row_normalization.clone();
+            options.attn_strength = args.attn_strength;
+            options.mlp_strength = args.mlp_strength;
+            options.device = args.device.clone();
+            options.bf16 = args.bf16;
+            options.harmful_data = args.harmful_data.clone();
+            options.harmless_data = args.harmless_data.clone();
+            options.max_prompts = args.max_prompts;
+            options.eval_prompts = args.eval_prompts;
+            options.max_new_tokens = args.max_new_tokens;
+            options.max_length = args.max_length;
+            let report = native_ablate(&options, args.dry_run)?;
+            print_json(&report)?;
+            return Ok(0);
+        }
+        #[cfg(not(feature = "ml"))]
+        {
+            return Err(RabidityError::heretic(
+                "native abliteration requires the Rust `ml` feature",
+            ));
+        }
+    }
+    if args.engine != "heretic" {
+        return Err(RabidityError::heretic(format!(
+            "unknown engine {:?}; expected native or heretic",
+            args.engine
+        )));
+    }
     let mut options = AblationOptions::new(args.model.clone(), args.output.clone());
     options.workdir = args.workdir.clone();
     options.n_trials = args.n_trials;
@@ -900,14 +992,12 @@ fn cmd_ablate(args: AblateArgs) -> Result<i32> {
 }
 
 fn cmd_finetune(args: FinetuneArgs) -> Result<i32> {
-    warn_if_no_accelerator();
     let options = args.training_options();
     print_json(&train(&options, args.dry_run)?)?;
     Ok(0)
 }
 
 fn cmd_preference(args: PreferenceArgs) -> Result<i32> {
-    warn_if_no_accelerator();
     let mut options = PreferenceOptions::new(
         args.model.clone(),
         args.data.clone(),
@@ -986,13 +1076,16 @@ fn cmd_port(args: PortArgs) -> Result<i32> {
     options.format = args.format.clone();
     options.quantize = args.quantize.clone();
     options.gguf = args.gguf.clone();
-    options.convert_script = args.convert_script.clone();
+
     options.quantize_bin = args.quantize_bin.clone();
     options.template = args.template.clone();
     options.template_file = args.template_file.clone();
     options.parser = args.parser.clone();
     options.num_ctx = args.num_ctx;
     options.stop = args.stop.clone();
+    options.convert_script = args.convert_script.clone();
+    options.from = args.r#from.clone();
+    options.no_system = args.no_system;
     print_json(&build_port(&options)?)?;
     Ok(0)
 }
@@ -1044,6 +1137,7 @@ fn cmd_quick(args: QuickArgs) -> Result<i32> {
         },
         ablate: RunAblateArgs {
             model: model.clone(),
+            engine: "native".to_string(),
             heretic_bin: None,
             base_config: None,
             n_trials: 1,
@@ -1126,7 +1220,6 @@ fn cmd_quick(args: QuickArgs) -> Result<i32> {
 }
 
 fn cmd_run(args: RunArgs) -> Result<i32> {
-    warn_if_no_accelerator();
     let workdir = args.workdir.clone();
     std::fs::create_dir_all(&workdir).map_err(|error| {
         RabidityError::message(format!("could not create {}: {}", workdir.display(), error))
@@ -1168,30 +1261,59 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
 
     let mut model = args.ablate.model.clone();
     if !args.skip_ablate {
-        let mut options = AblationOptions::new(
-            args.ablate.model.clone(),
-            workdir.join("ablated"),
-        );
-        options.workdir = workdir.clone();
-        options.n_trials = args.ablate.n_trials;
-        options.trial_index = args.ablate.trial_index;
-        options.modifier = args.ablate.modifier.clone();
-        options.export_strategy = args.ablate.export_strategy.clone();
-        options.quantization = args.ablate.quantization.clone();
-        options.checkpoint_action = args.ablate.checkpoint_action.clone();
-        options.max_shard_size = args.ablate.max_shard_size.clone();
-        options.batch_size = args.ablate.batch_size;
-        options.seed = Some(args.prepare.seed);
-        options.offload_folder = args.ablate.offload_folder.clone();
-        options.extra = parse_overrides(&args.ablate.set)?;
-        let (model_dir, _) = ablate(
-            &options,
-            args.ablate.heretic_bin.as_deref(),
-            args.ablate.base_config.as_deref(),
-            args.dry_run,
-        )?;
-        model = model_dir.to_string_lossy().to_string();
-        println!("[rabidity] ablated model: {}", model);
+        if args.ablate.engine == "native" {
+            #[cfg(feature = "ml")]
+            {
+                let output = workdir.join("ablated");
+                let mut options =
+                    NativeAblationOptions::new(args.ablate.model.clone(), output.clone());
+                options.workdir = workdir.clone();
+                options.n_trials = args.ablate.n_trials.max(1) as usize;
+                options.seed = args.prepare.seed.max(0) as u64;
+                options.device = args.device.clone();
+                options.bf16 = args.train.bf16;
+                let report = native_ablate(&options, args.dry_run)?;
+                println!(
+                    "[rabidity] native abliteration: {}",
+                    serde_json::to_string(&report)?
+                );
+                model = output.to_string_lossy().to_string();
+            }
+            #[cfg(not(feature = "ml"))]
+            {
+                return Err(RabidityError::heretic(
+                    "native abliteration requires the Rust `ml` feature",
+                ));
+            }
+        } else if args.ablate.engine == "heretic" {
+            let mut options =
+                AblationOptions::new(args.ablate.model.clone(), workdir.join("ablated"));
+            options.workdir = workdir.clone();
+            options.n_trials = args.ablate.n_trials;
+            options.trial_index = args.ablate.trial_index;
+            options.modifier = args.ablate.modifier.clone();
+            options.export_strategy = args.ablate.export_strategy.clone();
+            options.quantization = args.ablate.quantization.clone();
+            options.checkpoint_action = args.ablate.checkpoint_action.clone();
+            options.max_shard_size = args.ablate.max_shard_size.clone();
+            options.batch_size = args.ablate.batch_size;
+            options.seed = Some(args.prepare.seed);
+            options.offload_folder = args.ablate.offload_folder.clone();
+            options.extra = parse_overrides(&args.ablate.set)?;
+            let (model_dir, _) = ablate(
+                &options,
+                args.ablate.heretic_bin.as_deref(),
+                args.ablate.base_config.as_deref(),
+                args.dry_run,
+            )?;
+            model = model_dir.to_string_lossy().to_string();
+            println!("[rabidity] ablated model: {}", model);
+        } else {
+            return Err(RabidityError::heretic(format!(
+                "unknown engine {:?}; expected native or heretic",
+                args.ablate.engine
+            )));
+        }
     }
 
     let adapter_dir = workdir.join("adapter");

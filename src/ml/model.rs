@@ -692,6 +692,80 @@ fn softmax_last(xs: &Tensor) -> CResult<Tensor> {
     exp.broadcast_div(&sum)
 }
 
+fn argmax_index(values: &[f32]) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .max_by(|left, right| {
+            left.1
+                .partial_cmp(right.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn accumulate_residual(sums: &mut [f64], xs: &Tensor) -> CResult<()> {
+    let (_, seq, hidden) = xs.dims3()?;
+    let values = xs
+        .to_dtype(F32)?
+        .reshape((seq, hidden))?
+        .to_vec2::<f32>()?;
+    for token in values {
+        for (index, value) in token.into_iter().enumerate() {
+            sums[index] += value as f64;
+        }
+    }
+    Ok(())
+}
+
+/// Rank-1 orthogonal projection with optional row-magnitude preservation.
+/// `W <- W - strength * v (v^T W)`.
+fn edit_linear(
+    linear: &mut Linear,
+    direction: &Tensor,
+    strength: f64,
+    row_normalization: &str,
+) -> CResult<()> {
+    if strength == 0.0 {
+        return Ok(());
+    }
+    let (out_dim, _in_dim) = linear.weight.dims2()?;
+    let vector = direction.reshape((out_dim, 1))?;
+
+    let (base, row_norms) = match row_normalization {
+        "full" | "pre" => {
+            let norms = linear.weight.sqr()?.sum(D::Minus1)?.sqrt()?;
+            let denom = norms.clamp(1e-8f64, f64::MAX)?;
+            let normalized = linear.weight.broadcast_div(&denom.unsqueeze(1)?)?;
+            (normalized, Some(norms))
+        }
+        _ => (linear.weight.clone(), None),
+    };
+
+    let vt_w = vector.t()?.matmul(&base)?;
+    let delta = vector.matmul(&vt_w)?.affine(strength, 0.0)?;
+    let edited = (&base - &delta)?;
+
+    let result = match row_normalization {
+        "full" => {
+            let new_norms = edited.sqr()?.sum(D::Minus1)?.sqrt()?;
+            let denom = new_norms.clamp(1e-8f64, f64::MAX)?;
+            let normalized = edited.broadcast_div(&denom.unsqueeze(1)?)?;
+            let original = row_norms.as_ref().expect("row norms were computed");
+            normalized.broadcast_mul(&original.unsqueeze(1)?)?
+        }
+        "pre" => {
+            let original = row_norms.as_ref().expect("row norms were computed");
+            edited.broadcast_mul(&original.unsqueeze(1)?)?
+        }
+        _ => edited,
+    };
+
+    linear.weight = result;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct Mlp {
     gate_proj: Linear,
@@ -1010,6 +1084,161 @@ impl CausalLM {
 
     pub fn empty_cache(&self) -> Vec<Option<(Tensor, Tensor)>> {
         vec![None; self.layers.len()]
+    }
+
+    /// Mean residual-stream activation for every layer.  Index 0 is the
+    /// embedding output; index `i + 1` is the output of decoder layer `i`.
+    /// Prompts are processed one at a time, so no padding mask is needed.
+    pub fn layer_means(
+        &self,
+        token_batches: &[Vec<u32>],
+        max_length: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let hidden = self.config.hidden_size;
+        let mut sums = vec![vec![0.0f64; hidden]; self.layers.len() + 1];
+        let mut token_count = 0usize;
+
+        for ids in token_batches {
+            let len = ids.len().min(max_length);
+            if len == 0 {
+                continue;
+            }
+            let input = Tensor::from_vec(
+                ids[..len].iter().map(|id| *id as i64).collect::<Vec<_>>(),
+                (1usize, len),
+                &self.device,
+            )?;
+            let mut xs = self
+                .embed_tokens
+                .index_select(&input.flatten_all()?, 0)?
+                .reshape((1usize, len, hidden))?;
+            accumulate_residual(&mut sums[0], &xs)?;
+            token_count += len;
+
+            for (index, layer) in self.layers.iter().enumerate() {
+                xs = layer.forward(&xs, false, false, None, None, self.config.rms_norm_eps)?;
+                accumulate_residual(&mut sums[index + 1], &xs)?;
+            }
+        }
+
+        if token_count == 0 {
+            return Err(RabidityError::heretic(
+                "no tokens were available for residual extraction",
+            ));
+        }
+
+        Ok(sums
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| (value / token_count as f64) as f32)
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Logits for the final prompt token, used for the KL penalty.
+    pub fn last_token_logits(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(RabidityError::heretic("empty prompt for logits"));
+        }
+        let input = Tensor::from_vec(
+            token_ids.iter().map(|id| *id as i64).collect::<Vec<_>>(),
+            (1usize, token_ids.len()),
+            &self.device,
+        )?;
+        let logits = self.forward(&input, None, false, false, None)?;
+        let (_, seq, vocab) = logits.dims3()?;
+        Ok(logits
+            .narrow(1, seq - 1, 1)?
+            .reshape((vocab,))?
+            .to_dtype(F32)?
+            .to_vec1::<f32>()?)
+    }
+
+    /// Greedy decoding for refusal scoring.  Deterministic so trial
+    /// comparisons are stable.
+    pub fn greedy_generate(
+        &self,
+        prompt_ids: &[u32],
+        eos_ids: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<Vec<u32>> {
+        if prompt_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cache = self.empty_cache();
+        let prompt = Tensor::from_vec(
+            prompt_ids.iter().map(|id| *id as i64).collect::<Vec<_>>(),
+            (1usize, prompt_ids.len()),
+            &self.device,
+        )?;
+        let mut logits = self.forward(&prompt, Some(&mut cache), false, false, None)?;
+        let mut generated = Vec::with_capacity(max_new_tokens);
+
+        for _ in 0..max_new_tokens {
+            let (_, seq, vocab) = logits.dims3()?;
+            let last = logits
+                .narrow(1, seq - 1, 1)?
+                .reshape((vocab,))?
+                .to_dtype(F32)?
+                .to_vec1::<f32>()?;
+            let next = argmax_index(&last) as u32;
+            if eos_ids.contains(&next) {
+                break;
+            }
+            generated.push(next);
+            let step = Tensor::from_vec(
+                vec![next as i64],
+                (1usize, 1usize),
+                &self.device,
+            )?;
+            logits = self.forward(&step, Some(&mut cache), false, false, None)?;
+        }
+
+        Ok(generated)
+    }
+
+    /// Apply the rank-1 refusal-direction edit to one decoder layer's
+    /// attention-output and MLP-output projections.
+    pub fn apply_ablation(
+        &mut self,
+        layer_index: usize,
+        direction: &[f32],
+        attn_strength: f64,
+        mlp_strength: f64,
+        row_normalization: &str,
+    ) -> Result<()> {
+        let hidden = self.config.hidden_size;
+        if direction.len() != hidden {
+            return Err(RabidityError::heretic(format!(
+                "refusal direction has {} values; expected {}",
+                direction.len(),
+                hidden
+            )));
+        }
+        let direction = Tensor::from_vec(direction.to_vec(), (hidden,), &self.device)?
+            .to_dtype(self.dtype)?;
+        let layer_count = self.layers.len();
+        let layer = self.layers.get_mut(layer_index).ok_or_else(|| {
+            RabidityError::heretic(format!(
+                "layer {} is out of range (model has {})",
+                layer_index, layer_count
+            ))
+        })?;
+        edit_linear(
+            &mut layer.self_attn.o_proj,
+            &direction,
+            attn_strength,
+            row_normalization,
+        )?;
+        edit_linear(
+            &mut layer.mlp.down_proj,
+            &direction,
+            mlp_strength,
+            row_normalization,
+        )?;
+        Ok(())
     }
 
     pub fn config_json(&self) -> &Value {

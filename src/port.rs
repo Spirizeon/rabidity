@@ -35,12 +35,15 @@ pub struct PortOptions {
     pub quantize: Option<String>,
     pub gguf: Option<PathBuf>,
     pub convert_script: Option<PathBuf>,
+
     pub quantize_bin: Option<PathBuf>,
     pub template: Option<String>,
     pub template_file: Option<PathBuf>,
     pub parser: Option<String>,
     pub num_ctx: Option<i64>,
     pub stop: Vec<String>,
+    pub from: Option<PathBuf>,
+    pub no_system: bool,
 }
 
 impl PortOptions {
@@ -52,13 +55,16 @@ impl PortOptions {
             format: "both".to_string(),
             quantize: None,
             gguf: None,
-            convert_script: None,
+
             quantize_bin: None,
+            convert_script: None,
             template: None,
             template_file: None,
             parser: None,
             num_ctx: None,
             stop: Vec::new(),
+            from: None,
+            no_system: false,
         }
     }
 }
@@ -227,7 +233,7 @@ pub fn build_port(options: &PortOptions) -> Result<Value> {
             std::fs::copy(&supplied, &gguf_path).with_path(&gguf_path)?;
         }
         notes.push(format!("Copied supplied GGUF from {}.", supplied.display()));
-    } else {
+    } else if options.from.is_none() {
         conversion_command = Some(format!(
             "python convert_hf_to_gguf.py {} --outfile {} --outtype f16",
             options.model,
@@ -283,16 +289,29 @@ pub fn build_port(options: &PortOptions) -> Result<Value> {
         }
     }
 
+    let experimental = if options.from.is_some() && options.gguf.is_none() {
+        " --experimental"
+    } else {
+        ""
+    };
     let ollama_command = format!(
-        "cd {} && ollama create {} -f Modelfile",
+        "cd {} && ollama create {} -f Modelfile{}",
         target.display(),
-        name
+        name,
+        experimental
     );
     let lmstudio_dir = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".lmstudio")
         .join("models")
         .join(&name);
+
+    if options.from.is_some() {
+        notes.push(
+            "Modelfile FROM points at a merged safetensors directory; import with `ollama create --experimental`."
+                .to_string(),
+        );
+    }
 
     let mut template = options.template.clone();
     if let Some(template_file) = &options.template_file {
@@ -320,7 +339,14 @@ pub fn build_port(options: &PortOptions) -> Result<Value> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("{}.gguf", name));
-    let mut modelfile_lines = vec![format!("FROM ./{}", gguf_name)];
+    let from_line = match &options.from {
+        Some(path) => {
+            let path = absolute_path(&expand_tilde(&path.to_string_lossy()));
+            format!("FROM {}", path.display())
+        }
+        None => format!("FROM ./{}", gguf_name),
+    };
+    let mut modelfile_lines = vec![from_line];
     if let Some(parser) = &options.parser {
         modelfile_lines.push(format!("PARSER {}", parser));
     }
@@ -342,7 +368,9 @@ pub fn build_port(options: &PortOptions) -> Result<Value> {
             modelfile_lines.push(format!("PARAMETER stop \"{}\"", stop));
         }
     }
-    modelfile_lines.push(format!("SYSTEM \"\"\"{}\"\"\"", SYSTEM_PROMPT));
+    if !options.no_system {
+        modelfile_lines.push(format!("SYSTEM \"\"\"{}\"\"\"", SYSTEM_PROMPT));
+    }
     let modelfile = target.join("Modelfile");
     std::fs::write(&modelfile, format!("{}\n", modelfile_lines.join("\n")))
         .with_path(&modelfile)?;
@@ -435,7 +463,18 @@ pub fn build_port(options: &PortOptions) -> Result<Value> {
     manifest.insert("format".into(), Value::String(options.format.clone()));
     manifest.insert(
         "gguf".into(),
-        Value::String(gguf_path.to_string_lossy().to_string()),
+        if options.from.is_some() && options.gguf.is_none() {
+            Value::Null
+        } else {
+            Value::String(gguf_path.to_string_lossy().to_string())
+        },
+    );
+    manifest.insert(
+        "from".into(),
+        match &options.from {
+            Some(path) => Value::String(absolute_path(&expand_tilde(&path.to_string_lossy())).to_string_lossy().to_string()),
+            None => Value::Null,
+        },
     );
     manifest.insert(
         "modelfile".into(),

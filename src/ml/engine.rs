@@ -19,6 +19,10 @@ pub fn generate_completions(options: &EvaluationOptions, prompts: &[Example]) ->
         RabidityError::evaluation("--model is required when generating completions")
     })?;
     let device = select_device(options.device.as_deref())?;
+    eprintln!(
+        "[rabidity] generation device: {}",
+        super::trainer::describe_device(&device)
+    );
     let dtype = select_dtype(&device, false, false);
 
     let model_dir = crate::ml::model::resolve_model_dir(&model_ref)?;

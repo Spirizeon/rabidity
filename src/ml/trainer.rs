@@ -30,6 +30,18 @@ const IGNORE_INDEX: i64 = -100;
 // Device / dtype selection
 // ---------------------------------------------------------------------------
 
+pub fn describe_device(device: &Device) -> &'static str {
+    if device.is_cuda() {
+        "cuda"
+    } else if device.is_metal() {
+        "metal"
+    } else if device.is_cpu() {
+        "cpu"
+    } else {
+        "rocm"
+    }
+}
+
 pub fn select_device(requested: Option<&str>) -> Result<Device> {
     let name = requested.unwrap_or("auto");
     match name {
@@ -82,8 +94,8 @@ fn auto_device() -> Result<Device> {
 #[cfg(not(feature = "rocm"))]
 fn auto_device() -> Result<Device> {
     match Device::cuda_if_available(0) {
-        Ok(device) => Ok(device),
-        Err(_) => Ok(Device::Cpu),
+        Ok(device) if !device.is_cpu() => Ok(device),
+        Ok(_) | Err(_) => Ok(Device::Cpu),
     }
 }
 
@@ -314,6 +326,10 @@ pub fn train_sft(
     }
 
     let device = select_device(options.device.as_deref())?;
+    eprintln!(
+        "[rabidity] training device: {}",
+        describe_device(&device)
+    );
     let dtype = select_dtype(&device, options.bf16, options.fp16);
     let _ = device.set_seed(options.seed);
 
