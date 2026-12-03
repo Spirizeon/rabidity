@@ -1064,20 +1064,25 @@ fn write_safetensors_stream(path: &Path, entries: &[SaveEntry<'_>]) -> Result<()
         header_bytes.push(b' ');
     }
 
-    let file = fs::File::create(path).with_path(path)?;
+    let tmp_path = path.with_extension("safetensors.tmp");
+    let file = fs::File::create(&tmp_path).with_path(&tmp_path)?;
     let mut writer = BufWriter::new(file);
     writer
         .write_all(&(header_bytes.len() as u64).to_le_bytes())
-        .with_path(path)?;
-    writer.write_all(&header_bytes).with_path(path)?;
+        .with_path(&tmp_path)?;
+    writer.write_all(&header_bytes).with_path(&tmp_path)?;
     for entry in entries {
         let tensor = match &entry.source {
             SaveSource::Tensor(tensor) => (**tensor).clone(),
             SaveSource::Linear(linear) => linear.merged_weight()?,
         };
-        write_tensor_stream(&mut writer, &tensor, path)?;
+        write_tensor_stream(&mut writer, &tensor, &tmp_path)?;
     }
-    writer.flush().with_path(path)?;
+    writer.flush().with_path(&tmp_path)?;
+    drop(writer);
+    // Atomic rename: a killed process must not leave a partial file that the
+    // build script would later treat as a complete model.
+    fs::rename(&tmp_path, path).with_path(path)?;
     Ok(())
 }
 
