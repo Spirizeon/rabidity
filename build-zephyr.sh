@@ -550,14 +550,15 @@ log "Training data: $TRAIN_DATA ($(wc -l < "$TRAIN_DATA") records)"
 # 3. Training-data validation
 # ---------------------------------------------------------------------------
 
-# Validate the ChatML JSONL used for training; no author-context file is used.
+# Validate the SFT JSONL used for training.  Mirror src/data.rs::read_jsonl:
+# a record is either ChatML (`messages`, optional `tools`) or a
+# `prompt`/`completion` pair, which is what `rabidity prepare` emits.
 python3 - "$TRAIN_DATA" "${EVAL:-}" <<'PY'
 import json
 import os
 import sys
 
 train_path, eval_path = sys.argv[1], sys.argv[2]
-ROLES = {"system", "user", "assistant"}
 
 
 def check(path, label):
@@ -570,22 +571,29 @@ def check(path, label):
                 record = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise SystemExit(f"Invalid JSON in {label} data at {path}:{line_number}: {exc}")
-            messages = record.get("messages")
-            if not isinstance(messages, list) or not messages:
-                raise SystemExit(f"Invalid {label} record at {path}:{line_number}: missing messages")
-            for index, message in enumerate(messages):
-                if not isinstance(message, dict):
-                    raise SystemExit(f"Invalid {label} record at {path}:{line_number}: message {index} is not an object")
-                if message.get("role") not in ROLES:
+            if not isinstance(record, dict):
+                raise SystemExit(f"Invalid {label} record at {path}:{line_number}: expected a JSON object")
+
+            if "messages" in record:
+                messages = record["messages"]
+                if not isinstance(messages, list) or not messages:
                     raise SystemExit(
-                        f"Invalid {label} record at {path}:{line_number}: message {index} has role {message.get('role')!r}"
+                        f"Invalid {label} record at {path}:{line_number}: messages must be a non-empty list"
                     )
-                if not isinstance(message.get("content"), str):
-                    raise SystemExit(f"Invalid {label} record at {path}:{line_number}: message {index} has no string content")
-            if not any(message.get("role") == "user" for message in messages):
-                raise SystemExit(f"Invalid {label} record at {path}:{line_number}: no user message")
-            if not any(message.get("role") == "assistant" for message in messages):
-                raise SystemExit(f"Invalid {label} record at {path}:{line_number}: no assistant message")
+                for index, message in enumerate(messages):
+                    if not isinstance(message, dict) or "role" not in message:
+                        raise SystemExit(
+                            f"Invalid {label} record at {path}:{line_number}: message {index} needs a role"
+                        )
+                tools = record.get("tools")
+                if tools is not None and not isinstance(tools, list):
+                    raise SystemExit(f"Invalid {label} record at {path}:{line_number}: tools must be a list")
+            elif "prompt" in record and "completion" in record:
+                pass
+            else:
+                raise SystemExit(
+                    f"Invalid {label} record at {path}:{line_number}: expected messages, or prompt and completion"
+                )
             count += 1
     return count
 
