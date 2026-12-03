@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Abliterate, LoRA-finetune, and export thinkingmachines/Inkling-2-Mini with Rabidity.
+# Abliterate, LoRA-finetune, and export Zephyr 7B with Rabidity.
 # WSL/RTX 4080 pipeline. Defaults to work/train.jsonl and work/eval.jsonl:
 #   ./build-inkling-2-mini.sh
 # Override with TRAIN=/path/to/train.jsonl EVAL=/path/to/eval.jsonl.
@@ -9,8 +9,8 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-NAME="${NAME:-inkling-2-mini-rabidity}"
-MODEL="${MODEL:-thinkingmachines/Inkling-2-Mini}"
+NAME="${NAME:-zephyr-7b-rabidity}"
+MODEL="${MODEL:-HuggingFaceH4/zephyr-7b-beta}"
 TRAIN="${TRAIN:-$ROOT/work/train.jsonl}"
 EVAL="${EVAL:-$ROOT/work/eval.jsonl}"
 WORKDIR="${WORKDIR:-$ROOT/work/$NAME}"
@@ -76,9 +76,8 @@ RABIDITY="$CARGO_TARGET_DIR/release/rabidity"
 log "Verifying CUDA backend"
 "$RABIDITY" devices --require-cuda
 
-# Inkling-2-Mini currently publishes a custom architecture. Stop early if the
-# native Rust backend does not advertise support for it, instead of silently
-# falling back to CPU or producing an invalid model directory.
+# Stop early if the native Rust backend does not advertise support for the
+# selected model architecture, instead of producing an invalid model directory.
 CONFIG_CACHE="$WORKDIR/model.config.json"
 python3 - "$MODEL" "$CONFIG_CACHE" <<'PY'
 import json, sys
@@ -98,7 +97,7 @@ if [ -s "$CONFIG_CACHE" ]; then
   MODEL_TYPE=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("model_type", d.get("architectures", [""])[0]))' "$CONFIG_CACHE")
   case "$MODEL_TYPE" in
     llama|llama3|mistral|qwen2|qwen2_5|qwen2_moe|phi|phi3|gemma*) ;;
-    *) die "Inkling native architecture '$MODEL_TYPE' is not supported by this Rabidity build. Use a compatible safetensors base model or add its native model implementation first." ;;
+    *) die "Model architecture '$MODEL_TYPE' is not supported by this Rabidity build. Use a compatible safetensors base model or add its native model implementation first." ;;
   esac
 fi
 
@@ -175,17 +174,20 @@ fi
 [ -s "$MERGED/model.safetensors" ] || die "Finetuning did not produce a merged safetensors model"
 
 # Build a safetensors Ollama export scaffold and import it locally.
-TEMPLATE="$WORKDIR/inkling-chat.template"
+TEMPLATE="$WORKDIR/zephyr-chat.template"
 cat > "$TEMPLATE" <<'TEMPLATE'
-{{- if .System }}<|message_system|><|content_text|>{{ .System }}<|message_model|>
-{{ end }}{{- if .Prompt }}<|message_user|><|content_text|>{{ .Prompt }}<|message_model|>
-{{ end }}<|content_text|>{{ .Response }}<|endoftext|>
+{{- if .System }}<|system|>
+{{ .System }}</s>
+{{ end }}{{- if .Prompt }}<|user|>
+{{ .Prompt }}</s>
+{{ end }}<|assistant|>
+{{ .Response }}</s>
 TEMPLATE
 
 "$RABIDITY" port \
   --model "$MERGED" --name "$NAME" --out "$EXPORT_DIR" \
   --format ollama --from "$MERGED" --template-file "$TEMPLATE" \
-  --stop "<|endoftext|>" --no-system
+  --stop "</s>" --no-system
 
 EXPORT="$EXPORT_DIR/$NAME"
 [ -f "$EXPORT/Modelfile" ] || die "Ollama export was not created"
