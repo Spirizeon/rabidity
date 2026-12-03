@@ -52,6 +52,9 @@ half = { version = "2", optional = true }
 memmap2 = { version = "0.9", optional = true }
 safetensors = { version = "0.4", optional = true }
 tokenizers = { version = "0.22", optional = true }
+# Pin the CUDA 12.0 build selected by the Inkling WSL pipeline.  This avoids
+# cudarc 0.13.9 probing nvcc output with version-from-build-system.
+cudarc = { version = "0.13.9", optional = true, features = ["cuda-12000", "dynamic-linking"] }
 
 # Native HIP/ROCm backend.  This is Candle's ROCm fork, which exposes
 # `Device::new_rocm`.  It is only built when `--features rocm` is selected.
@@ -67,7 +70,7 @@ ml = [
     "tokenizers",
 ]
 # NVIDIA CUDA through Candle's native backend.
-cuda = ["ml", "candle-core/cuda"]
+cuda = ["ml", "candle-core/cuda", "dep:cudarc"]
 # AMD ROCm/HIP through Candle's ROCm fork.  The HIP runtime and rocBLAS must
 # be installed at build and run time (ROCM_PATH, usually /opt/rocm).
 rocm = ["ml", "dep:candle-core-rocm"]

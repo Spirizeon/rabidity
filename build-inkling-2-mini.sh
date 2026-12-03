@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Abliterate, LoRA-finetune, and export thinkingmachines/Inkling-2-Mini with Rabidity.
-# WSL/RTX 4080 pipeline. Supply your own ChatML training JSONL:
-#   TRAIN=/path/to/train.jsonl EVAL=/path/to/eval.jsonl ./build-inkling-2-mini.sh
+# WSL/RTX 4080 pipeline. Defaults to work/train.jsonl and work/eval.jsonl:
+#   ./build-inkling-2-mini.sh
+# Override with TRAIN=/path/to/train.jsonl EVAL=/path/to/eval.jsonl.
 # Run only in an authorized environment.
 set -Eeuo pipefail
 
@@ -10,8 +11,8 @@ cd "$ROOT"
 
 NAME="${NAME:-inkling-2-mini-rabidity}"
 MODEL="${MODEL:-thinkingmachines/Inkling-2-Mini}"
-TRAIN="${TRAIN:-$ROOT/work/inkling-2-mini/train.jsonl}"
-EVAL="${EVAL:-$ROOT/work/inkling-2-mini/eval.jsonl}"
+TRAIN="${TRAIN:-$ROOT/work/train.jsonl}"
+EVAL="${EVAL:-$ROOT/work/eval.jsonl}"
 WORKDIR="${WORKDIR:-$ROOT/work/$NAME}"
 ABLATED="$WORKDIR/ablated"
 ADAPTER="$WORKDIR/adapter"
@@ -48,7 +49,15 @@ die() { log "ERROR: $*" >&2; exit 1; }
 
 command -v nvidia-smi >/dev/null || die "NVIDIA drivers/nvidia-smi not found (inside WSL, enable GPU support and install NVIDIA's WSL driver)"
 nvidia-smi -L >/dev/null || die "No usable NVIDIA GPU found"
-command -v nvcc >/dev/null || [ -x "$CUDA_TOOLKIT_ROOT_DIR/bin/nvcc" ] || die "CUDA toolkit/nvcc not found. Set CUDA_TOOLKIT_ROOT_DIR to the Linux/WSL CUDA installation."
+NVCC_BIN="${CUDA_TOOLKIT_ROOT_DIR}/bin/nvcc"
+[ -x "$NVCC_BIN" ] || NVCC_BIN="$(command -v nvcc 2>/dev/null || true)"
+[ -n "$NVCC_BIN" ] && [ -x "$NVCC_BIN" ] || die "CUDA toolkit/nvcc not found. Set CUDA_TOOLKIT_ROOT_DIR to the Linux/WSL CUDA installation."
+CUDA_NVCC_VERSION=$("$NVCC_BIN" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
+case "$CUDA_NVCC_VERSION" in
+  12.0) ;;
+  "") die "Could not determine nvcc CUDA toolkit version from $NVCC_BIN" ;;
+  *) die "This Rabidity CUDA build is pinned to CUDA 12.0, but nvcc reports $CUDA_NVCC_VERSION" ;;
+esac
 [ -f "$TRAIN" ] || die "Training JSONL not found: $TRAIN (set TRAIN=/path/to/train.jsonl)"
 
 export CUDA_HOME="$CUDA_TOOLKIT_ROOT_DIR" CUDA_TOOLKIT_ROOT_DIR
