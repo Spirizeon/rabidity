@@ -44,17 +44,14 @@ which = "7"
 # ML backend. Kept optional so the data/corpus/port/eval/device commands build
 # and run without a tensor stack; the `ml` feature (on by default) enables
 # training and generation.
-# Candle is intentionally pinned to 0.8.x.  The maintained ROCm/HIP fork of
-# Candle (see the `rocm` feature) is based on this API revision, so the same
-# model/training code compiles against the CPU/CUDA build and the HIP build.
-candle-core = { version = "0.8.4", optional = true }
+# Candle 0.11 provides the cudarc generation compatible with CUDA 13.3.
+candle-core = { version = "0.11.1", optional = true }
 half = { version = "2", optional = true }
 memmap2 = { version = "0.9", optional = true }
 safetensors = { version = "0.4", optional = true }
 tokenizers = { version = "0.22", optional = true }
-# Pin the CUDA 12.0 build selected by the Inkling WSL pipeline.  This avoids
-# cudarc 0.13.9 probing nvcc output with version-from-build-system.
-cudarc = { version = "0.13.9", optional = true, features = ["cuda-12000", "dynamic-linking"] }
+# Pin the CUDA 13.3 build selected by the Inkling WSL pipeline.
+cudarc = { version = "0.19.10", optional = true, features = ["cuda-13030", "dynamic-linking"] }
 
 # Native HIP/ROCm backend.  This is Candle's ROCm fork, which exposes
 # `Device::new_rocm`.  It is only built when `--features rocm` is selected.

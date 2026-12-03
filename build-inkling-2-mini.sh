@@ -54,9 +54,9 @@ NVCC_BIN="${CUDA_TOOLKIT_ROOT_DIR}/bin/nvcc"
 [ -n "$NVCC_BIN" ] && [ -x "$NVCC_BIN" ] || die "CUDA toolkit/nvcc not found. Set CUDA_TOOLKIT_ROOT_DIR to the Linux/WSL CUDA installation."
 CUDA_NVCC_VERSION=$("$NVCC_BIN" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
 case "$CUDA_NVCC_VERSION" in
-  12.0) ;;
+  13.3) ;;
   "") die "Could not determine nvcc CUDA toolkit version from $NVCC_BIN" ;;
-  *) die "This Rabidity CUDA build is pinned to CUDA 12.0, but nvcc reports $CUDA_NVCC_VERSION" ;;
+  *) die "This Rabidity CUDA build is pinned to CUDA 13.3, but nvcc reports $CUDA_NVCC_VERSION" ;;
 esac
 [ -f "$TRAIN" ] || die "Training JSONL not found: $TRAIN (set TRAIN=/path/to/train.jsonl)"
 
