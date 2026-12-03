@@ -1071,14 +1071,25 @@ fn write_safetensors_stream(path: &Path, entries: &[SaveEntry<'_>]) -> Result<()
         .write_all(&(header_bytes.len() as u64).to_le_bytes())
         .with_path(&tmp_path)?;
     writer.write_all(&header_bytes).with_path(&tmp_path)?;
+    // WSL/Windows kills the VM when dirty page cache grows without bound while
+    // a multi-gigabyte file is being written.  Flush and sync every GiB so the
+    // kernel writes pages back instead of holding them all in host RAM.
+    let sync_interval = 1usize << 30;
+    let mut pending = 0usize;
     for entry in entries {
         let tensor = match &entry.source {
             SaveSource::Tensor(tensor) => (**tensor).clone(),
             SaveSource::Linear(linear) => linear.merged_weight()?,
         };
-        write_tensor_stream(&mut writer, &tensor, &tmp_path)?;
+        pending += write_tensor_stream(&mut writer, &tensor, &tmp_path)?;
+        if pending >= sync_interval {
+            writer.flush().with_path(&tmp_path)?;
+            writer.get_ref().sync_data().with_path(&tmp_path)?;
+            pending = 0;
+        }
     }
     writer.flush().with_path(&tmp_path)?;
+    writer.get_ref().sync_data().with_path(&tmp_path)?;
     drop(writer);
     // Atomic rename: a killed process must not leave a partial file that the
     // build script would later treat as a complete model.
@@ -1086,7 +1097,11 @@ fn write_safetensors_stream(path: &Path, entries: &[SaveEntry<'_>]) -> Result<()
     Ok(())
 }
 
-fn write_tensor_stream<W: Write>(writer: &mut W, tensor: &Tensor, path: &Path) -> Result<()> {
+fn write_tensor_stream<W: Write>(
+    writer: &mut W,
+    tensor: &Tensor,
+    path: &Path,
+) -> Result<usize> {
     let tensor = tensor.to_device(&Device::Cpu)?.contiguous()?;
     let dtype = tensor.dtype();
     let flat = tensor.flatten_all()?;
@@ -1151,7 +1166,7 @@ fn write_tensor_stream<W: Write>(writer: &mut W, tensor: &Tensor, path: &Path) -
         }
         offset += len;
     }
-    Ok(())
+    Ok(total.saturating_mul(dtype_size(dtype)?))
 }
 
 // ---------------------------------------------------------------------------
