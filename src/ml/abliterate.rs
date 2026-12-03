@@ -376,7 +376,7 @@ pub fn run(options: &NativeAblationOptions, dry_run: bool) -> Result<Value> {
         );
     }
 
-    let mut final_model = base.clone();
+    let mut final_model = base;
     apply_trial(
         &mut final_model,
         &directions,

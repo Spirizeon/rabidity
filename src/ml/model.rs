@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use half::{bf16, f16};
 use rand::Rng;
 use serde_json::{json, Value};
 
@@ -943,6 +945,211 @@ fn ensure_dir(path: &Path) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming safetensors writer
+// ---------------------------------------------------------------------------
+
+enum SaveSource<'a> {
+    Tensor(&'a Tensor),
+    Linear(&'a Linear),
+}
+
+struct SaveEntry<'a> {
+    name: String,
+    dtype: DType,
+    shape: Vec<usize>,
+    source: SaveSource<'a>,
+    start: usize,
+    end: usize,
+}
+
+fn dtype_name(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::F64 => Ok("F64"),
+        DType::F32 => Ok("F32"),
+        DType::F16 => Ok("F16"),
+        DType::BF16 => Ok("BF16"),
+        DType::I64 => Ok("I64"),
+        DType::U32 => Ok("U32"),
+        DType::U8 => Ok("U8"),
+        other => Err(RabidityError::training(format!(
+            "cannot serialise tensor dtype {other:?} to safetensors"
+        ))),
+    }
+}
+
+fn dtype_size(dtype: DType) -> Result<usize> {
+    match dtype {
+        DType::F64 | DType::I64 => Ok(8),
+        DType::F32 | DType::U32 => Ok(4),
+        DType::F16 | DType::BF16 => Ok(2),
+        DType::U8 => Ok(1),
+        other => Err(RabidityError::training(format!(
+            "cannot serialise tensor dtype {other:?} to safetensors"
+        ))),
+    }
+}
+
+fn push_save_entry<'a>(
+    entries: &mut Vec<SaveEntry<'a>>,
+    name: String,
+    dtype: DType,
+    shape: Vec<usize>,
+    source: SaveSource<'a>,
+) -> Result<()> {
+    let size = dtype_size(dtype)?;
+    let elements: usize = shape.iter().product();
+    let start = entries.last().map(|entry| entry.end).unwrap_or(0);
+    let end = start
+        .checked_add(elements.saturating_mul(size))
+        .ok_or_else(|| RabidityError::training("model is too large for one safetensors file"))?;
+    entries.push(SaveEntry {
+        name,
+        dtype,
+        shape,
+        source,
+        start,
+        end,
+    });
+    Ok(())
+}
+
+fn push_save_tensor<'a>(
+    entries: &mut Vec<SaveEntry<'a>>,
+    name: String,
+    tensor: &'a Tensor,
+) -> Result<()> {
+    push_save_entry(
+        entries,
+        name,
+        tensor.dtype(),
+        tensor.dims().to_vec(),
+        SaveSource::Tensor(tensor),
+    )
+}
+
+fn push_save_linear<'a>(
+    entries: &mut Vec<SaveEntry<'a>>,
+    name: String,
+    linear: &'a Linear,
+) -> Result<()> {
+    push_save_entry(
+        entries,
+        name,
+        linear.weight.dtype(),
+        linear.weight.dims().to_vec(),
+        SaveSource::Linear(linear),
+    )
+}
+
+/// Write a single-file safetensors model without ever holding the whole model
+/// in host RAM.  The header (name, dtype, shape, offsets) is built from tensor
+/// metadata first, then each tensor is copied to CPU and streamed in chunks.
+fn write_safetensors_stream(path: &Path, entries: &[SaveEntry<'_>]) -> Result<()> {
+    let mut header = serde_json::Map::new();
+    let _ = header.insert("__metadata__".into(), json!({ "format": "pt" }));
+    for entry in entries {
+        let name = dtype_name(entry.dtype)?;
+        let _ = header.insert(
+            entry.name.clone(),
+            json!({
+                "dtype": name,
+                "shape": &entry.shape,
+                "data_offsets": [entry.start, entry.end],
+            }),
+        );
+    }
+    let mut header_bytes = serde_json::to_vec(&Value::Object(header))?;
+    // safetensors pads the header so the data section starts 8-byte aligned.
+    while header_bytes.len() % 8 != 0 {
+        header_bytes.push(b' ');
+    }
+
+    let file = fs::File::create(path).with_path(path)?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .with_path(path)?;
+    writer.write_all(&header_bytes).with_path(path)?;
+    for entry in entries {
+        let tensor = match &entry.source {
+            SaveSource::Tensor(tensor) => (**tensor).clone(),
+            SaveSource::Linear(linear) => linear.merged_weight()?,
+        };
+        write_tensor_stream(&mut writer, &tensor, path)?;
+    }
+    writer.flush().with_path(path)?;
+    Ok(())
+}
+
+fn write_tensor_stream<W: Write>(writer: &mut W, tensor: &Tensor, path: &Path) -> Result<()> {
+    let tensor = tensor.to_device(&Device::Cpu)?.contiguous()?;
+    let dtype = tensor.dtype();
+    let flat = tensor.flatten_all()?;
+    let total = flat.elem_count();
+    let chunk = 1usize << 20;
+    let mut offset = 0usize;
+    while offset < total {
+        let len = (total - offset).min(chunk);
+        let part = flat.narrow(0, offset, len)?;
+        match dtype {
+            DType::F32 => {
+                let mut bytes = Vec::with_capacity(len * 4);
+                for value in part.to_vec1::<f32>()? {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::F64 => {
+                let mut bytes = Vec::with_capacity(len * 8);
+                for value in part.to_vec1::<f64>()? {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::F16 => {
+                let mut bytes = Vec::with_capacity(len * 2);
+                for value in part.to_vec1::<f16>()? {
+                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::BF16 => {
+                let mut bytes = Vec::with_capacity(len * 2);
+                for value in part.to_vec1::<bf16>()? {
+                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::I64 => {
+                let mut bytes = Vec::with_capacity(len * 8);
+                for value in part.to_vec1::<i64>()? {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::U32 => {
+                let mut bytes = Vec::with_capacity(len * 4);
+                for value in part.to_vec1::<u32>()? {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            DType::U8 => {
+                let bytes = part.to_vec1::<u8>()?;
+                writer.write_all(&bytes).with_path(path)?;
+            }
+            other => {
+                return Err(RabidityError::training(format!(
+                    "cannot serialise tensor dtype {other:?} to safetensors"
+                )))
+            }
+        }
+        offset += len;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
 
@@ -1493,26 +1700,30 @@ impl CausalLM {
 
     pub fn save_merged(&self, output: &Path) -> Result<()> {
         ensure_dir(output)?;
-        let mut tensors: HashMap<String, Tensor> = HashMap::new();
-        let cpu = Device::Cpu;
-        tensors.insert(
+        // Collect only tensor metadata here.  The old implementation copied
+        // every weight to CPU and held the whole model in a HashMap before
+        // handing it to `safetensors::save`, which then serialised a second
+        // full copy.  On a 7B bf16 model that is ~28 GB of host RAM and WSL
+        // kills the VM.  Write the file tensor-by-tensor instead.
+        let mut entries: Vec<SaveEntry<'_>> = Vec::new();
+        push_save_tensor(
+            &mut entries,
             "model.embed_tokens.weight".to_string(),
-            self.embed_tokens.to_device(&cpu)?.contiguous()?,
-        );
-        tensors.insert(
-            "model.norm.weight".to_string(),
-            self.norm.to_device(&cpu)?.contiguous()?,
-        );
+            &self.embed_tokens,
+        )?;
+        push_save_tensor(&mut entries, "model.norm.weight".to_string(), &self.norm)?;
         for (index, layer) in self.layers.iter().enumerate() {
             let prefix = format!("model.layers.{index}");
-            tensors.insert(
+            push_save_tensor(
+                &mut entries,
                 format!("{prefix}.input_layernorm.weight"),
-                layer.input_layernorm.to_device(&cpu)?.contiguous()?,
-            );
-            tensors.insert(
+                &layer.input_layernorm,
+            )?;
+            push_save_tensor(
+                &mut entries,
                 format!("{prefix}.post_attention_layernorm.weight"),
-                layer.post_attention_layernorm.to_device(&cpu)?.contiguous()?,
-            );
+                &layer.post_attention_layernorm,
+            )?;
             for (name, linear) in [
                 ("self_attn.q_proj", &layer.self_attn.q_proj),
                 ("self_attn.k_proj", &layer.self_attn.k_proj),
@@ -1522,25 +1733,24 @@ impl CausalLM {
                 ("mlp.up_proj", &layer.mlp.up_proj),
                 ("mlp.down_proj", &layer.mlp.down_proj),
             ] {
-                tensors.insert(
+                push_save_linear(
+                    &mut entries,
                     format!("{prefix}.{name}.weight"),
-                    linear.merged_weight()?.to_device(&cpu)?.contiguous()?,
-                );
+                    linear,
+                )?;
                 if let Some(bias) = linear.bias() {
-                    tensors.insert(
+                    push_save_tensor(
+                        &mut entries,
                         format!("{prefix}.{name}.bias"),
-                        bias.to_device(&cpu)?.contiguous()?,
-                    );
+                        bias,
+                    )?;
                 }
             }
         }
         if let Some(head) = &self.lm_head {
-            tensors.insert(
-                "lm_head.weight".to_string(),
-                head.to_device(&cpu)?.contiguous()?,
-            );
+            push_save_tensor(&mut entries, "lm_head.weight".to_string(), head)?;
         }
-        super::backend::safetensors::save(&tensors, output.join("model.safetensors"))?;
+        write_safetensors_stream(&output.join("model.safetensors"), &entries)?;
         for file in ["config.json", "generation_config.json"] {
             let from = self.model_dir.join(file);
             if from.is_file() {
