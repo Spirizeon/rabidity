@@ -363,6 +363,13 @@ impl RotaryEmbedding {
             .narrow(0, offset, length)?
             .reshape((1, 1, length, self.dim))?;
         let half = self.dim / 2;
+        // The RoPE table is built in F32 so the angles stay precise.  Cast the
+        // small cos/sin tables to the activation dtype (the same thing HF does
+        // with `cos.to(query.dtype)`); casting the whole activation up would
+        // allocate an extra F32 copy per layer for the backward pass.
+        let dtype = xs.dtype();
+        let cos = cos.to_dtype(dtype)?;
+        let sin = sin.to_dtype(dtype)?;
         let x1 = xs.narrow(3, 0, half)?;
         let x2 = xs.narrow(3, half, half)?;
         let rotated = Tensor::cat(&[x2.neg()?, x1], 3)?;
@@ -426,13 +433,20 @@ impl Lora {
     }
 
     fn forward(&self, xs: &Tensor, train: bool) -> CResult<Tensor> {
+        // LoRA matrices stay in F32 (they are the master weights for AdamW).
+        // Cast the small adapter matrices to the activation dtype instead of
+        // casting the activation up: that keeps bf16 activations at bf16 and
+        // avoids saving multi-GB F32 copies for the backward pass.
+        let dtype = xs.dtype();
+        let a = self.a.as_tensor().to_dtype(dtype)?;
+        let b = self.b.as_tensor().to_dtype(dtype)?;
         let xs = if train && self.dropout > 0.0 {
             dropout(xs, self.dropout)?
         } else {
             xs.clone()
         };
-        let hidden = xs.broadcast_matmul(&self.a.as_tensor().t()?)?;
-        let out = hidden.broadcast_matmul(&self.b.as_tensor().t()?)?;
+        let hidden = xs.broadcast_matmul(&a.t()?)?;
+        let out = hidden.broadcast_matmul(&b.t()?)?;
         out.affine(self.scale, 0.0)
     }
 }
@@ -454,7 +468,7 @@ fn dropout(xs: &Tensor, probability: f64) -> CResult<Tensor> {
         })
         .collect();
     let shape = xs.shape().dims().to_vec();
-    let mask = Tensor::from_vec(values, shape, xs.device())?;
+    let mask = Tensor::from_vec(values, shape, xs.device())?.to_dtype(xs.dtype())?;
     Ok((xs * &mask)?)
 }
 
@@ -533,7 +547,8 @@ impl Linear {
                     .b
                     .as_tensor()
                     .broadcast_matmul(lora.a.as_tensor())?
-                    .affine(lora.scale, 0.0)?;
+                    .affine(lora.scale, 0.0)?
+                    .to_dtype(self.weight.dtype())?;
                 Ok((&self.weight + &delta)?)
             }
         }
@@ -645,12 +660,12 @@ impl Attention {
         let scale = 1.0 / (self.head_dim as f64).sqrt();
         let mut scores = q.broadcast_matmul(&k.transpose(2, 3)?)?.affine(scale, 0.0)?;
         if let Some(mask) = causal_mask(seq_len, kv_len, offset, scores.device())? {
-            scores = scores.broadcast_add(&mask)?;
+            scores = scores.broadcast_add(&mask.to_dtype(scores.dtype())?)?;
         }
         if let Some(padding) = padding {
             // padding is (batch, seq) with 1 for real tokens.  A broadcast
             // additive mask of 0 for real and -1e9 for padded keys.
-            let additive = padding.to_dtype(F32)?.affine(1e9, -1e9)?;
+            let additive = padding.to_dtype(scores.dtype())?.affine(1e9, -1e9)?;
             let additive = additive.reshape((batch, 1, 1, padding.dim(1)?))?;
             scores = scores.broadcast_add(&additive)?;
         }
@@ -730,17 +745,23 @@ fn edit_linear(
     if strength == 0.0 {
         return Ok(());
     }
-    let (out_dim, _in_dim) = linear.weight.dims2()?;
+    // Run the projection in F32 even when the checkpoint is bf16/f16: the
+    // direction and row norms are small differences, and half precision loses
+    // too much of the signal (and would mix dtypes with the F32 RoPE/vector).
+    let weight_dtype = linear.weight.dtype();
+    let weight = linear.weight.to_dtype(F32)?;
+    let direction = direction.to_dtype(F32)?;
+    let (out_dim, _in_dim) = weight.dims2()?;
     let vector = direction.reshape((out_dim, 1))?;
 
     let (base, row_norms) = match row_normalization {
         "full" | "pre" => {
-            let norms = linear.weight.sqr()?.sum(D::Minus1)?.sqrt()?;
+            let norms = weight.sqr()?.sum(D::Minus1)?.sqrt()?;
             let denom = norms.clamp(1e-8f64, f64::MAX)?;
-            let normalized = linear.weight.broadcast_div(&denom.unsqueeze(1)?)?;
+            let normalized = weight.broadcast_div(&denom.unsqueeze(1)?)?;
             (normalized, Some(norms))
         }
-        _ => (linear.weight.clone(), None),
+        _ => (weight.clone(), None),
     };
 
     let vt_w = vector.t()?.matmul(&base)?;
@@ -762,7 +783,7 @@ fn edit_linear(
         _ => edited,
     };
 
-    linear.weight = result;
+    linear.weight = result.to_dtype(weight_dtype)?;
     Ok(())
 }
 
@@ -1217,8 +1238,7 @@ impl CausalLM {
                 hidden
             )));
         }
-        let direction = Tensor::from_vec(direction.to_vec(), (hidden,), &self.device)?
-            .to_dtype(self.dtype)?;
+        let direction = Tensor::from_vec(direction.to_vec(), (hidden,), &self.device)?;
         let layer_count = self.layers.len();
         let layer = self.layers.get_mut(layer_index).ok_or_else(|| {
             RabidityError::heretic(format!(
@@ -1425,7 +1445,8 @@ impl CausalLM {
         let safe_targets = flat_targets.clamp(0i64, (vocab - 1) as i64)?;
         let picked = flat_log.gather(&safe_targets, 1)?.reshape((batch, seq_len - 1))?;
         let valid = valid.reshape((batch, seq_len - 1))?;
-        picked.mul(&valid)?.sum(1)
+        // logits follow the model dtype; the mask is F32.
+        picked.to_dtype(F32)?.mul(&valid)?.sum(1)
     }
 
     pub fn save_adapter(
