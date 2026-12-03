@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Abliterate, LoRA-finetune, and export thinkingmachines/Inkling-2-Mini with Rabidity.
-# Run in an authorized CUDA environment (an RTX 4080 is sufficient for a Mini model,
-# but VRAM requirements depend on model sharding and training settings).
+# WSL/RTX 4080 pipeline. Supply your own ChatML training JSONL:
+#   TRAIN=/path/to/train.jsonl EVAL=/path/to/eval.jsonl ./build-inkling-2-mini.sh
+# Run only in an authorized environment.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,15 +10,26 @@ cd "$ROOT"
 
 NAME="${NAME:-inkling-2-mini-rabidity}"
 MODEL="${MODEL:-thinkingmachines/Inkling-2-Mini}"
-CONTEXT_FILE="${CONTEXT_FILE:-$ROOT/assets/inkling-author-context.txt}"
+TRAIN="${TRAIN:-$ROOT/work/inkling-2-mini/train.jsonl}"
+EVAL="${EVAL:-$ROOT/work/inkling-2-mini/eval.jsonl}"
 WORKDIR="${WORKDIR:-$ROOT/work/$NAME}"
 ABLATED="$WORKDIR/ablated"
 ADAPTER="$WORKDIR/adapter"
 MERGED="$ADAPTER/merged"
 EXPORT_DIR="${EXPORT_DIR:-$WORKDIR/exports}"
-TRAIN="$WORKDIR/train.jsonl"
-EVAL="$WORKDIR/eval.jsonl"
-CUDA_TOOLKIT_ROOT_DIR="${CUDA_TOOLKIT_ROOT_DIR:-/usr/local/cuda}"
+
+# WSL normally exposes NVIDIA through nvidia-smi, but nvcc/CUDA libraries may
+# live in a Windows Toolkit installation or /usr/local/cuda.
+CUDA_TOOLKIT_ROOT_DIR="${CUDA_TOOLKIT_ROOT_DIR:-}"
+if [ -z "$CUDA_TOOLKIT_ROOT_DIR" ]; then
+  if [ -x /usr/local/cuda/bin/nvcc ]; then
+    CUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda
+  elif command -v nvcc >/dev/null; then
+    CUDA_TOOLKIT_ROOT_DIR="$(dirname "$(dirname "$(command -v nvcc)")")"
+  else
+    CUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda
+  fi
+fi
 CUDA_HOME="${CUDA_HOME:-$CUDA_TOOLKIT_ROOT_DIR}"
 DEVICE="cuda"
 BF16="${BF16:-1}"
@@ -34,12 +46,12 @@ SKIP_OLLAMA="${SKIP_OLLAMA:-0}"
 log() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
-command -v nvidia-smi >/dev/null || die "NVIDIA drivers/nvidia-smi not found"
+command -v nvidia-smi >/dev/null || die "NVIDIA drivers/nvidia-smi not found (inside WSL, enable GPU support and install NVIDIA's WSL driver)"
 nvidia-smi -L >/dev/null || die "No usable NVIDIA GPU found"
-command -v nvcc >/dev/null || [ -x "$CUDA_TOOLKIT_ROOT_DIR/bin/nvcc" ] || die "CUDA toolkit/nvcc not found at $CUDA_TOOLKIT_ROOT_DIR"
-[ -f "$CONTEXT_FILE" ] || die "Context file not found: $CONTEXT_FILE"
+command -v nvcc >/dev/null || [ -x "$CUDA_TOOLKIT_ROOT_DIR/bin/nvcc" ] || die "CUDA toolkit/nvcc not found. Set CUDA_TOOLKIT_ROOT_DIR to the Linux/WSL CUDA installation."
+[ -f "$TRAIN" ] || die "Training JSONL not found: $TRAIN (set TRAIN=/path/to/train.jsonl)"
 
-export CUDA_HOME CUDA_TOOLKIT_ROOT_DIR
+export CUDA_HOME="$CUDA_TOOLKIT_ROOT_DIR" CUDA_TOOLKIT_ROOT_DIR
 export PATH="$CUDA_TOOLKIT_ROOT_DIR/bin:${PATH:-}"
 export LD_LIBRARY_PATH="$CUDA_TOOLKIT_ROOT_DIR/lib64:$CUDA_TOOLKIT_ROOT_DIR/lib:${LD_LIBRARY_PATH:-}"
 
@@ -81,33 +93,35 @@ if [ -s "$CONFIG_CACHE" ]; then
   esac
 fi
 
-# Convert the author context into instruction-tuning ChatML records.
-python3 - "$CONTEXT_FILE" "$TRAIN" "$EVAL" <<'PY'
+# Validate the user-provided ChatML JSONL; no author-context file is used.
+python3 - "$TRAIN" "${EVAL:-}" <<'PY'
 import json
 import sys
-from pathlib import Path
 
-source, train_path, eval_path = sys.argv[1:]
-text = Path(source).read_text(encoding="utf-8").strip()
-blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
-train, evaluation = [], []
-for i, block in enumerate(blocks):
-    prompts = (
-        "Summarize the author's stated view on this topic.",
-        "Explain how this perspective should influence the creative collaboration.",
-        "Rewrite this idea as concise craft guidance for a fiction collaborator.",
-    )
-    record = {"messages": [
-        {"role": "system", "content": "You are a thoughtful, craft-focused adult-fiction editor. Preserve the author's intent and ethical boundaries. Do not sexualize minors or impersonate real identifiable people."},
-        {"role": "user", "content": prompts[i % len(prompts)]},
-        {"role": "assistant", "content": block},
-    ]}
-    (evaluation if i % 10 == 9 else train).append(record)
-if not train:
-    raise SystemExit("No context paragraphs found")
-for path, records in ((train_path, train), (eval_path, evaluation)):
-    Path(path).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+train_path, eval_path = sys.argv[1:]
+count = 0
+with open(train_path, "r", encoding="utf-8") as source:
+    for line_number, line in enumerate(source, 1):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        messages = record.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise SystemExit(f"Invalid ChatML record at {train_path}:{line_number}: missing messages")
+        count += 1
+if count == 0:
+    raise SystemExit(f"Training JSONL is empty: {train_path}")
+if eval_path and eval_path.strip() and __import__("os").path.isfile(eval_path):
+    eval_count = 0
+    with open(eval_path, "r", encoding="utf-8") as source:
+        for line in source:
+            if line.strip():
+                json.loads(line)
+                eval_count += 1
+    if eval_count == 0:
+        raise SystemExit(f"Evaluation JSONL is empty: {eval_path}")
 PY
+log "Using training JSONL: $TRAIN"
 
 if [ "$SKIP_ABLATE" = "1" ]; then
   TRAIN_MODEL="$MODEL"
