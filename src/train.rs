@@ -13,6 +13,16 @@ use serde_json::{json, Map, Value};
 use crate::data::{read_jsonl, Example};
 use crate::error::{IoContext, RabidityError, Result};
 
+/// Device names the native backend accepts, including the aliases
+/// `select_named_device` understands.  Shared so `--device` never validates in
+/// one place and fails to open in another.
+pub fn is_known_device(name: &str) -> bool {
+    matches!(
+        name,
+        "cpu" | "cuda" | "gpu" | "rocm" | "hip" | "amd" | "mps" | "metal" | "auto" | "auto_cuda" | ""
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct TrainingOptions {
     pub model: String,
@@ -107,9 +117,9 @@ impl TrainingOptions {
             ));
         }
         if let Some(device) = &self.device {
-            if !matches!(device.as_str(), "cpu" | "cuda" | "rocm" | "mps" | "auto") {
+            if !is_known_device(device) {
                 return Err(RabidityError::training(
-                    "device must be cpu, cuda, rocm, mps, or auto",
+                    "device must be cpu, cuda (alias gpu), rocm (hip/amd), mps (metal), or auto",
                 ));
             }
         }
@@ -130,6 +140,8 @@ pub struct PreferenceOptions {
     pub data: PathBuf,
     pub output: PathBuf,
     pub adapter: Option<String>,
+    /// `--device` / `RABIDITY_DEVICE`; `None` means `auto`.
+    pub device: Option<String>,
     pub max_length: usize,
     pub max_prompt_length: usize,
     pub epochs: f64,
@@ -153,6 +165,7 @@ impl PreferenceOptions {
             data: data.into(),
             output: output.into(),
             adapter: None,
+            device: None,
             max_length: 1024,
             max_prompt_length: 512,
             epochs: 1.0,
@@ -178,6 +191,13 @@ impl PreferenceOptions {
         }
         if self.epochs <= 0.0 {
             return Err(RabidityError::training("epochs must be > 0"));
+        }
+        if let Some(device) = &self.device {
+            if !is_known_device(device) {
+                return Err(RabidityError::training(
+                    "device must be cpu, cuda (alias gpu), rocm (hip/amd), mps (metal), or auto",
+                ));
+            }
         }
         Ok(())
     }
@@ -432,6 +452,9 @@ pub fn train_preference(options: &PreferenceOptions, dry_run: bool) -> Result<Va
         },
     );
     info.insert("pairs".into(), Value::from(pairs.len()));
+    if let Some(device) = &options.device {
+        info.insert("device_request".into(), Value::String(device.clone()));
+    }
     info.insert("beta".into(), Value::from(options.beta));
     info.insert(
         "loss_type".into(),
