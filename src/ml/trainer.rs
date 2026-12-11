@@ -17,6 +17,7 @@ use rand::SeedableRng;
 use serde_json::{json, Map, Value};
 
 use crate::data::Example;
+use crate::devices::requested_device;
 use crate::error::{IoContext, RabidityError, Result};
 use crate::ml::backend::{DType, Device, Tensor, Var, D};
 use crate::ml::model::{AdapterInfo, CausalLM, LoraSpec};
@@ -42,12 +43,23 @@ pub fn describe_device(device: &Device) -> &'static str {
     }
 }
 
+/// Open the device named by `--device`, `RABIDITY_DEVICE`, or `auto`.
 pub fn select_device(requested: Option<&str>) -> Result<Device> {
-    let name = requested.unwrap_or("auto");
+    let (name, _source) = requested_device(requested);
+    select_named_device(&name)
+}
+
+/// Open one device by name.  `auto` prefers CUDA, then Metal, then CPU, so a
+/// CPU-only host keeps working with no flags.
+pub fn select_named_device(name: &str) -> Result<Device> {
     match name {
         "cpu" => Ok(Device::Cpu),
-        "cuda" | "gpu" => Device::new_cuda(0)
-            .map_err(|error| RabidityError::training(format!("could not open CUDA device: {error}"))),
+        "cuda" | "gpu" => Device::new_cuda(0).map_err(|error| {
+            RabidityError::training(format!(
+                "could not open CUDA device: {error} (rebuild with --features cuda; check the \
+                 NVIDIA driver and CUDA_VISIBLE_DEVICES)"
+            ))
+        }),
         "rocm" | "hip" | "amd" => open_rocm(),
         "mps" | "metal" => {
             #[cfg(feature = "metal")]
@@ -93,10 +105,27 @@ fn auto_device() -> Result<Device> {
 
 #[cfg(not(feature = "rocm"))]
 fn auto_device() -> Result<Device> {
-    match Device::cuda_if_available(0) {
-        Ok(device) if !device.is_cpu() => Ok(device),
-        Ok(_) | Err(_) => Ok(Device::Cpu),
+    // `cuda_if_available` answers `Ok(Cpu)` (or an error) when the build or the
+    // driver cannot provide CUDA, which is exactly the CPU fallback we want.
+    if let Ok(device) = Device::cuda_if_available(0) {
+        if !device.is_cpu() {
+            return Ok(device);
+        }
     }
+    // Metal is never returned by `cuda_if_available`, so a macOS build with
+    // `--features metal` used to need `--device mps` to reach the GPU at all.
+    #[cfg(feature = "metal")]
+    {
+        if let Ok(device) = Device::new_metal(0) {
+            return Ok(device);
+        }
+    }
+    Ok(Device::Cpu)
+}
+
+/// Short name for a dtype, for log lines and JSON reports.
+pub fn describe_dtype(dtype: DType) -> String {
+    format!("{dtype:?}").to_lowercase()
 }
 
 pub fn select_dtype(device: &Device, bf16: bool, fp16: bool) -> DType {
@@ -325,12 +354,15 @@ pub fn train_sft(
         }
     }
 
-    let device = select_device(options.device.as_deref())?;
-    eprintln!(
-        "[rabidity] training device: {}",
-        describe_device(&device)
-    );
+    let (request, source) = requested_device(options.device.as_deref());
+    let device = select_named_device(&request)?;
     let dtype = select_dtype(&device, options.bf16, options.fp16);
+    eprintln!(
+        "[rabidity] training device: {} {} (request {request} via {})",
+        describe_device(&device),
+        describe_dtype(dtype),
+        source.as_str()
+    );
     let _ = device.set_seed(options.seed);
 
     let (model_dir, tokenizer_dir) = resolve_model_and_tokenizer(&options.model)?;
@@ -574,8 +606,15 @@ pub fn train_preference(
         return Err(RabidityError::training("no preference pairs"));
     }
 
-    let device = select_device(None)?;
-    let dtype = if !device.is_cpu() && options.bf16 { DType::BF16 } else { F32 };
+    let (request, source) = requested_device(options.device.as_deref());
+    let device = select_named_device(&request)?;
+    let dtype = select_dtype(&device, options.bf16, false);
+    eprintln!(
+        "[rabidity] preference device: {} {} (request {request} via {})",
+        describe_device(&device),
+        describe_dtype(dtype),
+        source.as_str()
+    );
     let _ = device.set_seed(options.seed);
 
     let model_dir = crate::ml::model::resolve_model_dir(&options.model)?;
@@ -689,6 +728,8 @@ pub fn train_preference(
         "global_steps": global_step,
     });
     let mut summary_map = info;
+    summary_map.insert("device".into(), Value::String(describe_device(&device).to_string()));
+    summary_map.insert("dtype".into(), Value::String(describe_dtype(dtype)));
     summary_map.insert("metrics".into(), metrics.clone());
     summary_map.insert("adapter".into(), Value::String(output.to_string_lossy().to_string()));
     let summary = Value::Object(summary_map);
