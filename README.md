@@ -39,20 +39,30 @@ Ollama is optional and is only needed when using Ollama-specific workflows.
 
 ## Device selection and CUDA checks
 
-Native ML commands use `--device auto` by default. Auto mode selects CUDA when
-the binary was built with `--features cuda` and a usable CUDA device is available;
-it otherwise falls back to CPU. Use `--device cuda`, `--device rocm`, or
-`--device cpu` to override selection explicitly.
+Every native ML command picks a device in the same order: the `--device` flag,
+then the `RABIDITY_DEVICE` environment variable, then `auto`. Auto mode selects
+CUDA when the binary was built with `--features cuda` and a usable CUDA device is
+available, then Metal on a `--features metal` macOS build, and otherwise falls
+back to CPU. Use `--device cuda`, `--device rocm`, or `--device cpu` to override
+selection explicitly.
+
+`--device` is accepted by `ablate`, `finetune`, `preference`, `eval`, `generate`,
+`run`, and `quick`. `RABIDITY_DEVICE` sets the device for all of them at once,
+which is the short way to switch a whole pipeline:
 
 ```sh
 cargo build --release --features cuda --bins
-rabidity devices --require-cuda
-rabidity finetune --device auto --model ./model --data ./train.jsonl
+RABIDITY_DEVICE=cuda rabidity quick ./model
+rabidity finetune --device cuda --model ./model --data ./train.jsonl
+rabidity preference --device cuda --model ./model --data ./prefs.jsonl
 ```
 
-The device guard exits with status `2` when CUDA is unavailable. This is useful
-for CI and pipeline scripts that must not silently fall back to CPU. It also
-reports the effective backend for native training, abliteration, and generation.
+The same commands accept `--require-cuda`, which exits with status `2` when no
+usable CUDA device can be opened instead of falling back to CPU. That is the CI
+guard: a pipeline that must not quietly train on CPU keeps `auto` as its default
+and passes `--require-cuda`. `devices --require-cuda` answers the same question
+without training, and `devices` prints the effective backend for native training,
+abliteration, and generation.
 
 ## Development
 
