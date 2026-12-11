@@ -11,7 +11,7 @@ use crate::data::{
     build_examples, load_table, read_jsonl, resolve_schema, split_examples, summarize, write_jsonl,
     BuildOptions, Example, PROMPT_STYLES,
 };
-use crate::devices::{detect_devices, format_devices};
+use crate::devices::{cuda_guard, detect_devices, format_devices, requested_device};
 use crate::error::{RabidityError, Result};
 use crate::evaluate::{
     evaluate, extract_payload, generate_completions, write_report, EvaluationOptions,
@@ -198,8 +198,10 @@ pub struct AblateArgs {
     pub attn_strength: Option<f64>,
     #[arg(long, help = "native engine: fixed MLP peak strength instead of sampling")]
     pub mlp_strength: Option<f64>,
-    #[arg(long, help = "native engine: training device (auto, cpu, cuda, rocm, mps)")]
+    #[arg(long, help = "native engine: training device (auto, cpu, cuda, rocm, mps); RABIDITY_DEVICE also works")]
     pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
     #[arg(long, help = "native engine: use bf16 weights")]
     pub bf16: bool,
     #[arg(long, default_value_t = 24, help = "native engine: prompts used for direction extraction")]
@@ -256,8 +258,10 @@ pub struct FinetuneArgs {
     pub device_map: Option<String>,
     #[arg(long, default_value = "none", help = "load the base model in bitsandbytes quantization for LoRA SFT")]
     pub quantization: String,
-    #[arg(long, help = "training device; use cpu when the merged model does not fit VRAM")]
+    #[arg(long, help = "training device; use cpu when the merged model does not fit VRAM; RABIDITY_DEVICE also works")]
     pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
     #[arg(long, default_value_t = 3.0)]
     pub epochs: f64,
     #[arg(long, default_value_t = 2e-4)]
@@ -345,6 +349,10 @@ pub struct PreferenceArgs {
     pub output: Option<PathBuf>,
     #[arg(long, help = "existing LoRA adapter to continue from")]
     pub adapter: Option<String>,
+    #[arg(long, help = "training device (auto, cpu, cuda, rocm, mps); RABIDITY_DEVICE also works")]
+    pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
     #[arg(long, default_value_t = 1.0)]
     pub epochs: f64,
     #[arg(long, default_value_t = 5e-5)]
@@ -383,8 +391,10 @@ pub struct EvalArgs {
     pub temperature: f64,
     #[arg(long, default_value_t = 0.9)]
     pub top_p: f64,
-    #[arg(long)]
+    #[arg(long, help = "generation device (auto, cpu, cuda, rocm, mps); RABIDITY_DEVICE also works")]
     pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
     #[arg(long, default_value_t = 24)]
     pub min_chars: usize,
     #[arg(long, default_value_t = 20000)]
@@ -417,8 +427,10 @@ pub struct GenerateArgs {
     pub temperature: f64,
     #[arg(long, default_value_t = 0.9)]
     pub top_p: f64,
-    #[arg(long)]
+    #[arg(long, help = "generation device (auto, cpu, cuda, rocm, mps); RABIDITY_DEVICE also works")]
     pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
 }
 
 #[derive(Args, Debug)]
@@ -479,6 +491,10 @@ pub struct QuickArgs {
     pub no_port: bool,
     #[arg(long, help = "stage the pipeline without training")]
     pub dry_run: bool,
+    #[arg(long, help = "device for abliteration, training and evaluation (auto, cpu, cuda, rocm, mps)")]
+    pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -635,8 +651,10 @@ pub struct RunArgs {
     pub train: RunTrainArgs,
     #[arg(long, default_value_t = 512)]
     pub max_new_tokens: usize,
-    #[arg(long, help = "device for evaluation generation")]
+    #[arg(long, help = "device for abliteration, training and evaluation generation")]
     pub device: Option<String>,
+    #[arg(long, help = "exit 2 unless a usable CUDA device can be opened")]
+    pub require_cuda: bool,
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -929,6 +947,12 @@ fn cmd_corpus(args: CorpusArgs) -> Result<i32> {
 }
 
 fn cmd_ablate(args: AblateArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    // `--device` and `--require-cuda` describe the native engine; the heretic
+    // engine picks its own Python device, so the guard does not apply to it.
+    if args.engine == "native" && !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     if args.engine == "native" {
         #[cfg(feature = "ml")]
         {
@@ -992,18 +1016,27 @@ fn cmd_ablate(args: AblateArgs) -> Result<i32> {
 }
 
 fn cmd_finetune(args: FinetuneArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    if !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     let options = args.training_options();
     print_json(&train(&options, args.dry_run)?)?;
     Ok(0)
 }
 
 fn cmd_preference(args: PreferenceArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    if !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     let mut options = PreferenceOptions::new(
         args.model.clone(),
         args.data.clone(),
         args.output.clone().unwrap_or_else(|| PathBuf::from("adapter-dpo")),
     );
     options.adapter = args.adapter.clone();
+    options.device = args.device.clone();
     options.epochs = args.epochs;
     options.learning_rate = args.learning_rate;
     options.batch_size = args.batch_size;
@@ -1018,6 +1051,10 @@ fn cmd_preference(args: PreferenceArgs) -> Result<i32> {
 }
 
 fn cmd_eval(args: EvalArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    if !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     let options = EvaluationOptions {
         completions_file: args.data.clone(),
         model: args.model.clone(),
@@ -1043,6 +1080,10 @@ fn cmd_eval(args: EvalArgs) -> Result<i32> {
 }
 
 fn cmd_generate(args: GenerateArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    if !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     let mut prompt = args.prompt.clone().unwrap_or_default();
     if let Some(path) = &args.prompt_file {
         prompt = std::fs::read_to_string(path).map_err(|error| {
@@ -1176,7 +1217,8 @@ fn cmd_quick(args: QuickArgs) -> Result<i32> {
             save_merged: true,
         },
         max_new_tokens: 256,
-        device: None,
+        device: args.device.clone(),
+        require_cuda: args.require_cuda,
         dry_run: args.dry_run,
     };
     if args.no_corpus {
@@ -1220,6 +1262,10 @@ fn cmd_quick(args: QuickArgs) -> Result<i32> {
 }
 
 fn cmd_run(args: RunArgs) -> Result<i32> {
+    let (device, _source) = requested_device(args.device.as_deref());
+    if !cuda_guard(&device, args.require_cuda) {
+        return Ok(2);
+    }
     let workdir = args.workdir.clone();
     std::fs::create_dir_all(&workdir).map_err(|error| {
         RabidityError::message(format!("could not create {}: {}", workdir.display(), error))
@@ -1399,4 +1445,4 @@ pub fn read_examples(path: &Path) -> Result<Vec<Example>> {
 /// Unused helper kept for parity with the Python module's metadata type.
 pub fn metadata_map() -> BTreeMap<String, String> {
     BTreeMap::new()
-}
+        }
