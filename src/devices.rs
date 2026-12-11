@@ -70,19 +70,88 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(feature = "ml")]
-fn native_cuda_available() -> bool {
+pub fn native_cuda_available() -> bool {
     crate::ml::backend::Device::cuda_if_available(0)
         .map(|device| !device.is_cpu())
         .unwrap_or(false)
 }
 
 #[cfg(not(feature = "ml"))]
-fn native_cuda_available() -> bool {
+pub fn native_cuda_available() -> bool {
     false
 }
 
 fn cuda_feature_enabled() -> bool {
     cfg!(all(feature = "ml", feature = "cuda"))
+}
+
+/// Environment variable that selects the compute device for every command.
+///
+/// Precedence is the `--device` flag, then `RABIDITY_DEVICE`, then `auto`.
+/// Setting it once switches the whole pipeline (`run`, `quick`, `finetune`,
+/// `preference`, `ablate`, `eval`, `generate`) without changing flags, which is
+/// what CI jobs and the shell wrappers in this repo need.
+pub const DEVICE_ENV: &str = "RABIDITY_DEVICE";
+
+/// Where a device request came from, for log lines and reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSource {
+    Flag,
+    Environment,
+    Default,
+}
+
+impl DeviceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceSource::Flag => "flag",
+            DeviceSource::Environment => "env",
+            DeviceSource::Default => "default",
+        }
+    }
+}
+
+/// Resolve which device to open, without opening it.
+///
+/// `--device` wins, then `RABIDITY_DEVICE`, then `auto`.  This lives outside the
+/// ML module so the CLI can answer the question on builds without `ml`.
+pub fn requested_device(flag: Option<&str>) -> (String, DeviceSource) {
+    if let Some(value) = flag.map(str::trim).filter(|value| !value.is_empty()) {
+        return (value.to_string(), DeviceSource::Flag);
+    }
+    if let Some(value) = std::env::var(DEVICE_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return (value, DeviceSource::Environment);
+    }
+    ("auto".to_string(), DeviceSource::Default)
+}
+
+/// CI guard behind `--require-cuda`.
+///
+/// Returns `false` when the caller should exit with status 2, the same code
+/// `devices --require-cuda` uses.  `auto` passes when a CUDA device is really
+/// usable, so a pipeline can keep `auto` as its default and still fail instead
+/// of quietly training on CPU.
+pub fn cuda_guard(requested: &str, require_cuda: bool) -> bool {
+    if !require_cuda {
+        return true;
+    }
+    if !matches!(requested, "cuda" | "gpu" | "auto" | "auto_cuda") {
+        eprintln!(
+            "[rabidity] --require-cuda conflicts with device {requested:?}; use --device cuda or auto"
+        );
+        return false;
+    }
+    if !native_cuda_available() {
+        eprintln!(
+            "[rabidity] --require-cuda: no usable CUDA device on this host. Rebuild with --features cuda, check the NVIDIA driver and CUDA_VISIBLE_DEVICES, or drop --require-cuda to allow the CPU fallback."
+        );
+        return false;
+    }
+    true
 }
 
 fn cuda_toolkit_detected() -> bool {
@@ -415,5 +484,40 @@ pub fn warn_if_no_accelerator() {
         {
             eprintln!("[rabidity]   fix: {}", recommendation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test, sequential: these mutate process-wide environment state.
+    #[test]
+    fn device_request_precedence() {
+        std::env::remove_var(DEVICE_ENV);
+        let (name, source) = requested_device(None);
+        assert_eq!((name.as_str(), source), ("auto", DeviceSource::Default));
+
+        std::env::set_var(DEVICE_ENV, "cuda");
+        let (name, source) = requested_device(None);
+        assert_eq!((name.as_str(), source), ("cuda", DeviceSource::Environment));
+
+        let (name, source) = requested_device(Some("cpu"));
+        assert_eq!((name.as_str(), source), ("cpu", DeviceSource::Flag));
+
+        // An empty or blank flag is not a request, so the environment still wins.
+        let (name, source) = requested_device(Some("   "));
+        assert_eq!((name.as_str(), source), ("cuda", DeviceSource::Environment));
+
+        std::env::remove_var(DEVICE_ENV);
+    }
+
+    #[test]
+    fn require_cuda_refuses_the_cpu_fallback() {
+        assert!(cuda_guard("auto", false));
+        assert!(!cuda_guard("cpu", true));
+        assert!(!cuda_guard("rocm", true));
+        // `auto` passes only when a CUDA device can really be opened.
+        assert_eq!(cuda_guard("auto", true), native_cuda_available());
     }
 }
