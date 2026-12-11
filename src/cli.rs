@@ -1445,4 +1445,4 @@ pub fn read_examples(path: &Path) -> Result<Vec<Example>> {
 /// Unused helper kept for parity with the Python module's metadata type.
 pub fn metadata_map() -> BTreeMap<String, String> {
     BTreeMap::new()
-        }
+}
